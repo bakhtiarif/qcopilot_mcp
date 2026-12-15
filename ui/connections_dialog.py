@@ -129,7 +129,7 @@ class QuickRegisterServiceDialog(QDialog):
 
 class BrowserConnectionsDialog(QDialog):
     """
-    Modal governance manager opened via the `Data` button on the Q-Copilot MCP start screen and `+` menu.
+    Modal governance manager opened via Plugins > Q-Copilot MCP > QGIS Browser Data Connections....
     """
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:

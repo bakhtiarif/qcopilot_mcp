@@ -3,19 +3,17 @@ name=Q-Copilot MCP
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=QGIS geospatial AI copilot and local MCP server (Claude Code, Codex, Antigravity) for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.1.0
+description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
+version=2.0.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
-    Q-Copilot MCP is a fork of Q-Copilot that also exposes every QGIS tool through a built-in local Model Context Protocol (MCP) server, so external agents such as Claude Code, OpenAI Codex CLI, and Google Antigravity can operate QGIS directly (with in-QGIS approval dialogs and automatic checkpoints for write actions).
+    Q-Copilot MCP is the MCP companion of the Q-Copilot chat plugin. It has no chat panel and no built-in LLM. Instead, it runs a local Model Context Protocol (MCP) server inside QGIS, so external agents such as Claude Code, OpenAI Codex CLI, and Google Antigravity can operate your live QGIS session. It runs on QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, with zero external pip dependencies.
 
-    Q-Copilot MCP is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, requiring zero external pip dependencies.
-
-    - Multi-Provider AI and Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama, LM Studio, and vLLM gateways with zero intermediary cloud relay or telemetry.
-    - Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, automatic cartographic layer ordering (Point -> Line -> Polygon -> Raster -> Basemap), Symbolic Cartographic QA, and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
-    - Connected Folders and Layers Panel Drag-and-Drop: Drag layers or groups directly from the QGIS Layers panel into prompts, and mount local workspace folders (Read-Only or Read and Write) with Windows NTFS file-lock protection.
-    - QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection governance and zero credential exposure via QgsAuthManager.
+    - Local and private: listens on 127.0.0.1 only, requires a bearer token, and rejects non-loopback Host/Origin headers. A pure-stdlib stdio bridge is included for subprocess-based clients.
+    - User in control: Ask / Careful / Autopilot permission modes, an in-QGIS approval dialog for every change, automatic project checkpoints, and a one-click "Undo last agent change".
+    - Gold-Standard Spatial Harness: local UTM and Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP aggregation, DE-9IM predicates, ColorBrewer 2.0 cartography, automatic layer ordering, and OGC GeoPackage + SLD + ISO 19157-1 lineage export, with spatial pre-flight checks on every tool call.
+    - Connected Folders and QGIS Browser Connections: agents only reach folders you connect (Read-Only or Read and Write) and saved Browser connections you mark Active (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OAPIF, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, SensorThings), with credentials kept in QgsAuthManager.
 
     Acknowledgments: Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review. Spatial quality-control rules and scoring policies in the topology audit tools are adapted with appreciation from GeoQC by Ananda Gunawan (MIT License): https://github.com/nandaisnanda/GeoQC
 
@@ -28,8 +26,12 @@ deprecated=False
 server=False
 hasProcessingProvider=no
 license=GPL-2.0-or-later
-tags=ai,copilot,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
+tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.0.0
+    - Split into a standalone MCP plugin: removed the chat panel, LLM provider profiles, and locator filter (the chat stays in the Q-Copilot plugin)
+    - New menu: toolbar start/stop toggle, MCP Server settings with permission mode, Connected Folders, QGIS Browser Data Connections, and "Undo last agent change"
+    - Settings import from Q-Copilot is limited to folders, connections, and permission mode; LLM API keys are never copied
     1.1.0
     - Renamed to Q-Copilot MCP (package q_copilot_mcp, isolated QGIS settings namespace) so it can be installed side by side with Q-Copilot
     - Added built-in local MCP server (Streamable HTTP on 127.0.0.1 with bearer token and Origin checks) exposing all QGIS tools to Claude Code, Codex CLI, and Antigravity, plus a stdlib stdio bridge script

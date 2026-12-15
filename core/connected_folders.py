@@ -246,7 +246,7 @@ def resolve_in_connected_folders(
         return (
             "",
             None,
-            "No active Connected Folders. Click 'Folders' on the Q-Copilot MCP start screen (or inside the '+' menu) to connect and enable a folder first.",
+            "No active Connected Folders. Open Plugins > Q-Copilot MCP > Connected Folders... in QGIS to connect and enable a folder first.",
         )
 
     text = str(raw_path or "").strip()
@@ -335,7 +335,7 @@ def format_connected_folders_prompt(settings: SettingsStore | None = None) -> st
         return (
             f"\n\n<connected_folders status=\"none\">\n"
             f"No active Connected Folders are mounted{note}. You cannot access local disk folders outside active Connected Folders. "
-            "Ask the user to click 'Folders' on the start screen (or inside the '+' menu) to connect and enable a folder.\n"
+            "Ask the user to open Plugins > Q-Copilot MCP > Connected Folders... to connect and enable a folder.\n"
             "</connected_folders>"
         )
 

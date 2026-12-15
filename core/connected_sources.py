@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compat import is_main_qt_thread
-from .profiles import scrub_secrets
+from .redaction import scrub_secrets
 from .settings import SettingsStore
 
 BROWSER_PROVIDER_LABELS: dict[str, str] = {
@@ -316,7 +316,7 @@ class ConnectedSourceStore:
         if not active:
             return (
                 None,
-                "No QGIS Browser connections are currently Active for AI access. Ask the user to click 'Data' on the Q-Copilot MCP start screen (or inside the '+' menu) and enable the desired QGIS Browser connection.",
+                "No QGIS Browser connections are currently Active for AI access. Ask the user to open Plugins > Q-Copilot MCP > QGIS Browser Data Connections... and enable the desired QGIS Browser connection.",
             )
         needle = str(connection_or_key or "").strip()
         prov_low = str(provider or "").strip().lower()

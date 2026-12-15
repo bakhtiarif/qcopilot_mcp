@@ -5,7 +5,7 @@ Main-Thread QGIS Backend for the Local MCP Server (`core/mcp_bridge.py`).
 `McpHttpServer` (core/mcp_server.py) answers requests on background threads. Every QGIS /
 Qt access must happen on the main GUI thread, so `McpBridge` marshals work there through a
 queued Qt signal and hands the result back with a `threading.Event` - the same pattern the
-chat panel's `QCopilotSession` uses for its own tool calls.
+original Q-Copilot chat session uses for its own tool calls.
 
 Per tool call:
 1. (main)   permission mode + spatial pre-flight harness + approval dialog + auto-checkpoint
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -26,8 +27,7 @@ from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
 
 from .compat import capture_qgis_net_config, exec_dialog, get_plugin_metadata, is_main_qt_thread, qt_enum, set_active_cancel_event
 from .output_guard import humanize_tool_call
-from .profiles import scrub_payload
-from .session import extract_images, needs_user_approval
+from .redaction import scrub_payload
 from .settings import SettingsStore
 from .spatial_harness import build_post_execution_digest, preflight_check_tool_call
 from .tool_registry import ToolRegistry, ToolSpec, sanitize_schema, tool_error
@@ -42,13 +42,15 @@ OPEN_WORLD_TOOLS = PREFETCH_TOOLS | {"add_basemap_xyz", "connection_query_or_wri
 CALL_TIMEOUT_SEC = 600.0
 CHECKPOINT_REFRESH_SEC = 600.0
 MAX_TEXT_CHARS = 200_000
+_DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
+_RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
 MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop session (live project, layers, map canvas, Processing, layouts, connected folders and QGIS Browser connections).
 1. Start with `get_project_context`, then `get_layer_info` for the layers involved (geometry, CRS, extent, feature count, fields). Ground every statement in tool results.
 2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server's spatial pre-flight harness may reject or auto-heal unsafe calls; read its `_error`, `suggestion` and `_auto_healed` fields and adapt.
 3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools). Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
-4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the panel is in Ask mode. A project checkpoint is captured automatically before the first change, and the user can undo from the Q-Copilot MCP panel.
-5. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one in the panel.
+4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. A project checkpoint is captured automatically before changes; the user can roll back with Plugins > Q-Copilot MCP > Undo last agent change.
+5. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one via Plugins > Q-Copilot MCP > Connected Folders / Data Connections.
 6. After styling or layout changes, verify with `audit_cartography_and_quality` or `render_map` (returns a PNG image).
 7. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`."""
 
@@ -153,12 +155,7 @@ class McpBridge(QObject):
         return dict(self._server_info)
 
     def instructions(self) -> str:
-        custom = ""
-        try:
-            custom = self._settings.custom_instructions
-        except Exception:
-            custom = ""
-        return MCP_INSTRUCTIONS + (f"\n\nUser custom instructions:\n{custom}" if custom else "")
+        return MCP_INSTRUCTIONS
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [dict(t) for t in self._tools]
@@ -207,11 +204,11 @@ class McpBridge(QObject):
         danger = spec.effective_danger(args)
 
         if mode == "ask" and danger != "read":
-            self._log(f"Refused {name} (panel is in Ask / read-only mode)", "warning")
+            self._log(f"Refused {name} (server is in Ask / read-only mode)", "warning")
             return tool_error(
                 f"Tool `{name}` changes data, but Q-Copilot MCP is in Ask (read-only) mode.",
                 code="READ_ONLY_MODE",
-                suggestion="Ask the user to switch the permission mode in the Q-Copilot MCP panel to Careful or Autopilot.",
+                suggestion="Ask the user to switch the permission mode in Plugins > Q-Copilot MCP > MCP Server to Careful or Autopilot.",
             )
 
         try:
@@ -372,6 +369,42 @@ class McpBridge(QObject):
                 },
             })
         return tools
+
+
+def needs_user_approval(
+    danger: str,
+    mode: str,
+    tool_name: str,
+    always_confirm: bool,
+    session_approved: set[str] | frozenset[str],
+) -> bool:
+    if always_confirm:
+        return tool_name not in session_approved
+    if danger == "read" or mode == "autopilot":
+        return False
+    return tool_name not in session_approved
+
+
+def extract_images(value: Any, images_out: list[str], max_images: int = 3) -> Any:
+    """Replaces base64 images inside a payload with placeholders and collects them as data URIs."""
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) > 256:
+            if _DATA_IMAGE_RE.match(s):
+                if len(images_out) < max_images:
+                    images_out.append("".join(s.split()))
+                return f"[Image extracted ({len(s)} base64 chars)]"
+            if s.startswith(_RAW_IMG_PREFIXES) and len(s) > 600:
+                mime = "image/png" if s.startswith("iVBOR") else ("image/jpeg" if s.startswith("/9j/") else "image/webp")
+                if len(images_out) < max_images:
+                    images_out.append(f"data:{mime};base64,{''.join(s.split())}")
+                return f"[Image extracted ({len(s)} base64 chars)]"
+        return value
+    if isinstance(value, dict):
+        return {k: extract_images(v, images_out, max_images) for k, v in value.items()}
+    if isinstance(value, list):
+        return [extract_images(v, images_out, max_images) for v in value]
+    return value
 
 
 def _html_escape(text: str) -> str:

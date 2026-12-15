@@ -14,6 +14,7 @@ from qgis.PyQt.QtCore import QTimer
 from qgis.PyQt.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -35,6 +36,11 @@ from .theme import build_dock_stylesheet, detect_qgis_theme
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "mcp_stdio_bridge.py")
 SERVER_KEY = "qgis"
+PERMISSION_MODES = (
+    ("ask", "Ask: read-only, every change is refused"),
+    ("careful", "Careful: approve each change in a QGIS dialog (recommended)"),
+    ("autopilot", "Autopilot: run changes without asking (checkpoint still captured)"),
+)
 
 
 class McpController(Protocol):
@@ -140,8 +146,7 @@ class McpServerDialog(QDialog):
         intro = QLabel(
             "Let external AI agents (Claude Code, Codex CLI, Antigravity, ...) operate this QGIS session "
             "through the Model Context Protocol. The server listens on <b>127.0.0.1</b> only and requires the "
-            "token below. Changes still follow the panel's permission mode (Ask / Careful / Autopilot) and "
-            "ask for approval here in QGIS.",
+            "token below. Whether agents may change data is set by the permission mode below.",
             self,
         )
         intro.setWordWrap(True)
@@ -171,6 +176,17 @@ class McpServerDialog(QDialog):
         btn_apply.clicked.connect(self._apply)
         row.addWidget(btn_apply)
         lay.addLayout(row)
+
+        # --- permission mode
+        p_row = QHBoxLayout()
+        p_row.addWidget(QLabel("Permission mode:", self))
+        self._cb_perm = QComboBox(self)
+        for key, label in PERMISSION_MODES:
+            self._cb_perm.addItem(label, key)
+        self._cb_perm.setCurrentIndex(max(0, self._cb_perm.findData(self._settings.permission_mode)))
+        self._cb_perm.currentIndexChanged.connect(self._on_perm_changed)
+        p_row.addWidget(self._cb_perm, 1)
+        lay.addLayout(p_row)
 
         # --- token row
         t_row = QHBoxLayout()
@@ -250,6 +266,10 @@ class McpServerDialog(QDialog):
         self._refresh_status()
         if not ok:
             QMessageBox.warning(self, "Q-Copilot MCP", msg)
+
+    def _on_perm_changed(self, _idx: int) -> None:
+        self._settings.permission_mode = str(self._cb_perm.currentData() or "careful")
+        self._refresh_status()
 
     def _toggle_token(self, show: bool) -> None:
         mode = "EchoMode.Normal" if show else "EchoMode.Password"

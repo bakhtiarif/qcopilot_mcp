@@ -176,7 +176,7 @@ def _list_sources(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
         "total_discovered_in_qgis_browser": total_saved,
         "connections": [c.to_public_dict() for c in active],
         "note": (
-            "If a needed QGIS Browser connection is not listed above, ask the user to click 'Data' in Q-Copilot MCP and check 'Active' next to that connection."
+            "If a needed QGIS Browser connection is not listed above, ask the user to open Plugins > Q-Copilot MCP > QGIS Browser Data Connections... and check 'Active' next to that connection."
             if total_saved > len(active)
             else ""
         ),
