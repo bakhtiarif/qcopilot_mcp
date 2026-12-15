@@ -39,7 +39,7 @@ class ConnectedFoldersDialog(QDialog):
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Q-Copilot — Connected Workspace Folders")
+        self.setWindowTitle("Q-Copilot MCP — Connected Workspace Folders")
         self.resize(740, 440)
         self._store = ConnectedFolderStore(settings)
         self._folders: list[ConnectedFolder] = [
@@ -48,7 +48,7 @@ class ConnectedFoldersDialog(QDialog):
 
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Grant Q-Copilot direct local file access ONLY to active Connected Folders below.\n"
+            "Grant Q-Copilot MCP direct local file access ONLY to active Connected Folders below.\n"
             "• Check 'Active' to allow AI tools to inspect, load, or export GeoPackages/rasters/scripts in that folder.\n"
             "• Uncheck 'Active' at any time to disconnect a folder immediately without losing it from your list."
         )

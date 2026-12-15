@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Main `QCopilotDock` (`QgsDockWidget`) Panel for Q-Copilot (`ui/dock_panel.py`).
+Main `QCopilotDock` (`QgsDockWidget`) Panel for Q-Copilot MCP (`ui/dock_panel.py`).
 
 Layout:
 1. Top `ProviderBar`: `[● Profile Selector] [☑ Image Vision] [API Profiles]`
 2. Header Bar: `[+ New Chat] [Thread Selector] [Undo Checkpoint]`
 3. Main Area:
-   - `EmptyState` Start Screen (when thread is empty): Q-Copilot Hero + `Folders (N)` & `Data (N)` pills (zero `Examples`!).
+   - `EmptyState` Start Screen (when thread is empty): Q-Copilot MCP Hero + `Folders (N)` & `Data (N)` pills (zero `Examples`!).
    - Scrollable Chat Stream (when conversation is active): User bubbles, streaming Assistant Markdown cards
      (with 1-click conditional Next-Action Chips), collapsible Tool cards, Permission Approval cards, and `ask_user` cards.
 4. `ComposerCard`:
@@ -27,7 +27,7 @@ import re
 import time
 from typing import Any
 
-_LOG = logging.getLogger("q_copilot")
+_LOG = logging.getLogger("q_copilot_mcp")
 
 from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize, QTimer, Qt
 from qgis.PyQt.QtGui import QGuiApplication, QIcon, QImage, QKeyEvent, QKeySequence, QPixmap
@@ -240,7 +240,7 @@ def _layer_obj_to_record(lyr: Any) -> dict[str, Any]:
         elif is_raster_layer(lyr):
             geom_str = "Raster"
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 240)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 240)
 
     rec: dict[str, Any] = {
         "id": lid,
@@ -306,7 +306,7 @@ def extract_dropped_project_layers(
                 if ulid and ulid not in layer_ids:
                     layer_ids.append(ulid)
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 306)
+            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 306)
 
     all_records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -330,7 +330,7 @@ def extract_dropped_project_layers(
 def _accept_copy_drop_only(event: Any) -> None:
     """
     CRITICAL SAFETY: Explicitly forces `Qt.DropAction.CopyAction` so `QgsLayerTreeView`
-    NEVER treats a drop into Q-Copilot as an internal `MoveAction` that removes/reorders
+    NEVER treats a drop into Q-Copilot MCP as an internal `MoveAction` that removes/reorders
     the layer inside QGIS's Layers panel!
     """
     copy_act = qt_enum(Qt, "DropAction.CopyAction", "CopyAction")
@@ -551,7 +551,7 @@ class ComposerTextEdit(QPlainTextEdit):
                 cur = self.cursorForPosition(_drop_event_pos(event))
                 self.setTextCursor(cur)
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 412)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 412)
             return
         if _extract_image_file_urls(md):
             _accept_copy_drop_only(event)
@@ -603,7 +603,7 @@ class ComposerTextEdit(QPlainTextEdit):
 
 
 class QCopilotDock(_BaseDockWidget):
-    """Primary Q-Copilot Dockable Panel inside QGIS."""
+    """Primary Q-Copilot MCP Dockable Panel inside QGIS."""
 
     def __init__(
         self,
@@ -613,8 +613,8 @@ class QCopilotDock(_BaseDockWidget):
         parent: QWidget | None = None,
     ) -> None:
         ver = get_plugin_metadata().get("version") or ""
-        super().__init__(f"Q-Copilot v{ver}" if ver else "Q-Copilot", parent)
-        self.setObjectName("QCopilotDock")
+        super().__init__(f"Q-Copilot MCP v{ver}" if ver else "Q-Copilot MCP", parent)
+        self.setObjectName("QCopilotMCPDock")
         self.setAcceptDrops(True)
         self._iface = iface
         self._settings = settings
@@ -926,7 +926,7 @@ class QCopilotDock(_BaseDockWidget):
             if ver
             else ""
         )
-        title = QLabel(f"<b style='font-size:16px;'>Q-Copilot</b>{ver_html}", hero)
+        title = QLabel(f"<b style='font-size:16px;'>Q-Copilot MCP</b>{ver_html}", hero)
         if align_center is not None:
             title.setAlignment(align_center)
         h_lay.addWidget(title)
@@ -1124,7 +1124,7 @@ class QCopilotDock(_BaseDockWidget):
         if ok:
             self._lbl_status.setText(msg)
         else:
-            QMessageBox.information(self, "Q-Copilot — Undo", msg)
+            QMessageBox.information(self, "Q-Copilot MCP — Undo", msg)
 
     def _open_plus_menu(self) -> None:
         menu = QMenu(self)
@@ -1325,7 +1325,7 @@ class QCopilotDock(_BaseDockWidget):
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
                         item["preview_text"] = fh.read(12000)
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 1009)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 1009)
             self._attachments.append(item)
         self._render_attachment_chips()
 

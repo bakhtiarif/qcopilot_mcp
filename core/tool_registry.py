@@ -3,7 +3,7 @@
 Clean-Room Typed Tool Registry, Self-Documented JSON Schema Compiler,
 ACI-Compressed Core Toolset (19 Core Tools), and Intent-Based Pre-Router.
 
-100% of tool schemas and parameter descriptions come directly from Q-Copilot's
+100% of tool schemas and parameter descriptions come directly from Q-Copilot MCP's
 own Python `ToolSpec` declarations — zero external server JSON dumps.
 """
 
@@ -147,7 +147,7 @@ META_DISCOVERY_TOOLS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": "search_qgis_tools",
-            "description": "Search all registered Q-Copilot tools by keyword or category when you need a specialist tool not currently in your active tool list.",
+            "description": "Search all registered Q-Copilot MCP tools by keyword or category when you need a specialist tool not currently in your active tool list.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -179,7 +179,7 @@ META_DISCOVERY_TOOLS: tuple[dict[str, Any], ...] = (
 
 
 class ToolRegistry:
-    """Central registry of clean-room Q-Copilot tools."""
+    """Central registry of clean-room Q-Copilot MCP tools."""
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}

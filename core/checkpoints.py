@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only project checkpointing and in-place restoration for Q-Copilot (`core/checkpoints.py`)."""
+"""Read-only project checkpointing and in-place restoration for Q-Copilot MCP (`core/checkpoints.py`)."""
 from __future__ import annotations
 
 from contextlib import suppress
@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-_LOG = logging.getLogger("q_copilot")
+_LOG = logging.getLogger("q_copilot_mcp")
 _UNSET: Any = object()
 QgsCoordinateReferenceSystem = QgsCoordinateTransform = QgsCoordinateTransformContext = _UNSET
 QgsFeature = QgsField = QgsGeometry = QgsPrintLayout = QgsProject = QgsRasterLayer = _UNSET
@@ -267,7 +267,7 @@ class CheckpointManager:
     MAX_CHECKPOINTS = 12
 
     def __init__(self, root_dir: str | None = None) -> None:
-        self._root: str = root_dir or os.path.join(tempfile.gettempdir(), f"q_copilot_ckpts_{os.getpid()}")
+        self._root: str = root_dir or os.path.join(tempfile.gettempdir(), f"q_copilot_mcp_ckpts_{os.getpid()}")
         os.makedirs(self._root, exist_ok=True)
         self._items: list[CheckpointRecord] = []
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""About & Version Dialog for Q-Copilot (`ui/about_dialog.py`)."""
+"""About & Version Dialog for Q-Copilot MCP (`ui/about_dialog.py`)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class AboutDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         meta = get_plugin_metadata(force_reload=True)
-        name = meta.get("name") or "Q-Copilot"
+        name = meta.get("name") or "Q-Copilot MCP"
         version = meta.get("version") or "0.0.0"
         author = meta.get("author") or "Bakhtiar Arif"
         lic = meta.get("license") or "GPL-2.0-or-later"

@@ -2,9 +2,9 @@
 """
 Clean-Room QGIS Plugin Lifecycle Controller & Locator Bar Filter (`plugin.py`).
 
-Integrates `Q-Copilot` into QGIS 3.28 - 4.99 (PyQt5 & PyQt6) across Windows 10/11, macOS, and Linux:
+Integrates `Q-Copilot MCP` into QGIS 3.28 - 4.99 (PyQt5 & PyQt6) across Windows 10/11, macOS, and Linux:
 - Dockable panel (`QCopilotDock`) docked to the right area by default
-- Toolbar (`QCopilotToolbar`), Plugins menu (`Q-Copilot`), and shortcut (`Ctrl+Shift+G`)
+- Toolbar (`QCopilotToolbar`), Plugins menu (`Q-Copilot MCP`), and shortcut (`Ctrl+Shift+G`)
 - QGIS Locator filter (`geo <prompt>`) to trigger spatial commands directly from `Ctrl+K`
 """
 
@@ -39,10 +39,10 @@ class QCopilotLocatorFilter(QgsLocatorFilter):
         self._on_trigger_prompt = on_trigger_prompt
 
     def name(self) -> str:
-        return "q_copilot_prompt"
+        return "q_copilot_mcp_prompt"
 
     def displayName(self) -> str:
-        return "Q-Copilot Spatial AI (geo <prompt>)"
+        return "Q-Copilot MCP Spatial AI (geo <prompt>)"
 
     def prefix(self) -> str:
         return "geo"
@@ -56,7 +56,7 @@ class QCopilotLocatorFilter(QgsLocatorFilter):
             return
         res = QgsLocatorResult()
         res.filter = self
-        res.displayString = f"Ask Q-Copilot: {q}"
+        res.displayString = f"Ask Q-Copilot MCP: {q}"
         try:
             res.setUserData(q)
         except AttributeError:
@@ -67,7 +67,7 @@ class QCopilotLocatorFilter(QgsLocatorFilter):
         try:
             prompt = result.userData() if callable(getattr(result, "userData", None)) else result.userData
         except Exception:
-            prompt = str(result.displayString or "").replace("Ask Q-Copilot: ", "", 1)
+            prompt = str(result.displayString or "").replace("Ask Q-Copilot MCP: ", "", 1)
         if prompt:
             QTimer.singleShot(0, lambda p=str(prompt): self._on_trigger_prompt(p))
 
@@ -75,7 +75,7 @@ class QCopilotLocatorFilter(QgsLocatorFilter):
 class QCopilotPlugin:
     """Main QGIS Plugin class instantiated by `classFactory(iface)` in `__init__.py`."""
 
-    MENU_NAME = "&Q-Copilot"
+    MENU_NAME = "&Q-Copilot MCP"
 
     def __init__(self, iface: Any) -> None:
         self.iface = iface
@@ -103,10 +103,10 @@ class QCopilotPlugin:
         main_win = self.iface.mainWindow() if self.iface is not None else None
         icon = self._plugin_icon()
 
-        self.action_toggle = QAction(icon, "Q-Copilot Panel", main_win)
+        self.action_toggle = QAction(icon, "Q-Copilot MCP Panel", main_win)
         self.action_toggle.setCheckable(True)
         self.action_toggle.setShortcut(QKeySequence("Ctrl+Shift+G"))
-        self.action_toggle.setToolTip("Toggle Q-Copilot Spatial AI Panel (Ctrl+Shift+G)")
+        self.action_toggle.setToolTip("Toggle Q-Copilot MCP Spatial AI Panel (Ctrl+Shift+G)")
         self.action_toggle.triggered.connect(self.toggle_dock)
 
         self.action_folders = QAction(make_vector_icon("folder", "#14B8A6", 18), "Connected Folders...", main_win)
@@ -119,14 +119,14 @@ class QCopilotPlugin:
         self.action_profiles.triggered.connect(self._open_profiles)
 
         ver = get_plugin_metadata().get("version") or ""
-        about_label = f"About Q-Copilot (v{ver})..." if ver else "About Q-Copilot..."
+        about_label = f"About Q-Copilot MCP (v{ver})..." if ver else "About Q-Copilot MCP..."
         self.action_about = QAction(make_vector_icon("info", "#14B8A6", 18), about_label, main_win)
         self.action_about.triggered.connect(self._open_about)
 
         if self.iface is not None:
-            self.toolbar = self.iface.addToolBar("Q-Copilot")
+            self.toolbar = self.iface.addToolBar("Q-Copilot MCP")
             if self.toolbar is not None:
-                self.toolbar.setObjectName("QCopilotToolbar")
+                self.toolbar.setObjectName("QCopilotMCPToolbar")
                 self.toolbar.addAction(self.action_toggle)
 
             for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
@@ -194,19 +194,19 @@ class QCopilotPlugin:
             try:
                 self.iface.deregisterLocatorFilter(self.locator_filter)
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 183)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 183)
             self.locator_filter = None
 
         if self.dock is not None:
             try:
                 self.dock.shutdown_dock()
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 190)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 190)
             if self.iface is not None:
                 try:
                     self.iface.removeDockWidget(self.dock)
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 195)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 195)
             self.dock.deleteLater()
             self.dock = None
 
@@ -216,7 +216,7 @@ class QCopilotPlugin:
                     try:
                         self.iface.removePluginMenu(self.MENU_NAME, act)
                     except Exception:
-                        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 205)
+                        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 205)
 
         if self.toolbar is not None:
             self.toolbar.deleteLater()

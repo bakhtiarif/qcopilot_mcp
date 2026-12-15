@@ -292,7 +292,7 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
     try:
         run_processing_safe("native:createspatialindex", {"INPUT": work}, project=proj)
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 285)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 285)
 
     work.setName(str(args.get("output_name") or f"{lyr.name()}_clean").strip())
     add_layer_cartographic(proj, work)
@@ -371,7 +371,7 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
                 try:
                     vals[col] = float(rv)
                 except (TypeError, ValueError):
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 364)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 364)
         rid = len(j_recs)
         j_recs.append((rid, jg, vals))
         bf = QgsFeature(rid)
@@ -517,7 +517,7 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
                     if math.isfinite(fv):
                         vals.append(fv)
                 except (TypeError, ValueError):
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 503)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 503)
         if not vals:
             return tool_error(f"Numeric field '{field}' has no finite values.")
         vals.sort()
@@ -620,7 +620,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
     os.makedirs(os.path.dirname(resolved_path), exist_ok=True)
     tcrs_raw = str(args.get("target_crs") or "").strip()
     tcrs = QgsCoordinateReferenceSystem(f"EPSG:{tcrs_raw}" if tcrs_raw.isdigit() else tcrs_raw) if tcrs_raw else None
-    lineage = str(args.get("lineage_notes") or "Validated and bundled by Q-Copilot Spatial Harness.").strip()
+    lineage = str(args.get("lineage_notes") or "Validated and bundled by Q-Copilot MCP Spatial Harness.").strip()
 
     # Windows NTFS File-Lock Guard (`[WinError 32]` protection)
     detached = detach_locked_canvas_layers([resolved_path])
@@ -631,7 +631,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
             try:
                 os.remove(resolved_path)
             except OSError:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 615)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 615)
 
         for idx, ref in enumerate(refs):
             lyr = resolve_qgis_layer(ref)
@@ -682,10 +682,10 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
                 if lyr.renderer() is not None:
                     gpkg_lyr.setRenderer(lyr.renderer().clone())
                 try:
-                    gpkg_lyr.saveStyleToDatabase(tbl, "Default Q-Copilot Style (QML + OGC SLD)", True, "")
+                    gpkg_lyr.saveStyleToDatabase(tbl, "Default Q-Copilot MCP Style (QML + OGC SLD)", True, "")
                     st_ok = True
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 660)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 660)
                 try:
                     md = QgsLayerMetadata()
                     md.setTitle(lyr.name())
@@ -698,7 +698,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
                     gpkg_lyr.saveDefaultMetadata()
                     md_ok = True
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 673)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 673)
             del gpkg_lyr
             release_qgis_handle()
 
@@ -734,7 +734,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
             finally:
                 conn.close()
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 702)
+            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 702)
     finally:
         reattach_canvas_layers(detached)
 
@@ -784,7 +784,7 @@ def _audit_cartography_and_quality(args: dict[str, Any], settings: SettingsStore
                 "axis_warning": detect_swapped_lat_lon(*wb) if wb else None,
             })
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 752)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 752)
 
     lesson = str(args.get("record_project_lesson") or "").strip()
     if lesson:

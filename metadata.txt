@@ -1,14 +1,16 @@
 [general]
-name=Q-Copilot
+name=Q-Copilot MCP
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.0.7
+description=QGIS geospatial AI copilot and local MCP server (Claude Code, Codex, Antigravity) for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
+version=1.1.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
-    Q-Copilot is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, requiring zero external pip dependencies.
+    Q-Copilot MCP is a fork of Q-Copilot that also exposes every QGIS tool through a built-in local Model Context Protocol (MCP) server, so external agents such as Claude Code, OpenAI Codex CLI, and Google Antigravity can operate QGIS directly (with in-QGIS approval dialogs and automatic checkpoints for write actions).
+
+    Q-Copilot MCP is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, requiring zero external pip dependencies.
 
     - Multi-Provider AI and Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama, LM Studio, and vLLM gateways with zero intermediary cloud relay or telemetry.
     - Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, automatic cartographic layer ordering (Point -> Line -> Polygon -> Raster -> Basemap), Symbolic Cartographic QA, and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
@@ -17,17 +19,21 @@ about=
 
     Acknowledgments: Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review. Spatial quality-control rules and scoring policies in the topology audit tools are adapted with appreciation from GeoQC by Ananda Gunawan (MIT License): https://github.com/nandaisnanda/GeoQC
 
-homepage=https://github.com/bakhtiarif/Q_Copilot
-repository=https://github.com/bakhtiarif/Q_Copilot
-tracker=https://github.com/bakhtiarif/Q_Copilot/issues
+homepage=https://github.com/CHANGE_ME/q_copilot_mcp
+repository=https://github.com/CHANGE_ME/q_copilot_mcp
+tracker=https://github.com/CHANGE_ME/q_copilot_mcp/issues
 icon=icons/logo.png
 experimental=False
 deprecated=False
 server=False
 hasProcessingProvider=no
 license=GPL-2.0-or-later
-tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
+tags=ai,copilot,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
 changelog=
+    1.1.0
+    - Renamed to Q-Copilot MCP (package q_copilot_mcp, isolated QGIS settings namespace) so it can be installed side by side with Q-Copilot
+    - Added built-in local MCP server (Streamable HTTP on 127.0.0.1 with bearer token and Origin checks) exposing all QGIS tools to Claude Code, Codex CLI, and Antigravity, plus a stdlib stdio bridge script
+    - Write and destructive MCP tool calls reuse the spatial pre-flight harness, permission modes (Ask/Careful/Autopilot), in-QGIS approval dialogs, and automatic project checkpoints
     1.0.7
     - Added token and timing style telemetry: SSE stream_options include_usage with local fallback estimator, prompt cache hit tracking, message timestamps, live tool execution stopwatches, status-bar elapsed timer, and per-thread context token badge
     - Optimized token consumption: slimmed default always-active tools from 19 to 9 core tools with expanded intent routing across all 49 tools, compressed system prompt and output contract, deduplicated stale project contexts on prior turns, and tightened tool result compaction

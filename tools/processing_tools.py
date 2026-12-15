@@ -64,7 +64,7 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
                 if opts:
                     row["enum_options"] = [{"index": i, "label": str(o)} for i, o in enumerate(opts)]
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 65)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 65)
         params_out.append(row)
 
     outputs_out = [{"name": o.name(), "description": o.description(), "type": o.type()} for o in alg.outputDefinitions()]
@@ -181,7 +181,7 @@ def register_processing_tools(registry: ToolRegistry) -> None:
         name="run_processing",
         category="processing",
         danger="write",
-        description="Execute a QGIS Processing algorithm on project layers (guarded automatically by Q-Copilot's Geodesic CRS, Disjoint BBox, and Anti-MAUP Pre-Flight Harness).",
+        description="Execute a QGIS Processing algorithm on project layers (guarded automatically by Q-Copilot MCP's Geodesic CRS, Disjoint BBox, and Anti-MAUP Pre-Flight Harness).",
         parameters={
             "type": "object",
             "properties": {

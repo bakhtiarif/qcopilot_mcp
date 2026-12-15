@@ -1,6 +1,6 @@
 # License & Clean-Room Authorship Notice
 
-**Q-Copilot (`q_copilot`)**
+**Q-Copilot MCP (`q_copilot_mcp`)** — a fork of Q-Copilot (`q_copilot`) with a built-in MCP server.
 Copyright (C) 2026 Bakhtiar Arif.
 Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review.
 
@@ -10,7 +10,7 @@ the License, or (at your option) any later version (`GPL-2.0-or-later`)** (see `
 
 ## Clean-Room Provenance & Architecture
 - **100% Original Implementation**: All Python source files (`core/`, `tools/`, `ui/`, `plugin.py`),
-  tool JSON schemas, and vector compass-globe icons in `q_copilot` are authored from scratch against
+  tool JSON schemas, and vector compass-globe icons in `q_copilot_mcp` are authored from scratch against
   the public QGIS Python API (`qgis.core`, `qgis.gui`, `qgis.processing`), GDAL/OGR, PROJ, GEOS,
   OGC specifications, ColorBrewer 2.0 palettes, and the Python standard library.
 - **Zero Telemetry & Zero Third-Party Cloud Relay**: Requests connect exclusively to the endpoint URL

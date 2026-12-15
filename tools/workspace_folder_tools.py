@@ -15,7 +15,7 @@ import stat
 import zipfile
 from typing import Any
 
-_LOG = logging.getLogger("q_copilot")
+_LOG = logging.getLogger("q_copilot_mcp")
 
 from ..core.compat import (
     add_layer_cartographic,
@@ -70,7 +70,7 @@ def _peek_gpkg_sublayers(gpkg_path: str) -> list[dict[str, Any]]:
         finally:
             conn.close()
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 72)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 72)
     return out
 
 
@@ -83,7 +83,7 @@ def _peek_zip_gis_members(zip_path: str) -> list[str]:
                 if ext in (".shp", ".gpkg", ".geojson", ".fgb", ".kml", ".tif", ".tiff"):
                     members.append(name)
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 85)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 85)
     return members[:30]
 
 
@@ -275,7 +275,7 @@ def _search_text(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
                             if len(hits) >= 60:
                                 break
             except OSError:
-                logging.getLogger("q_copilot").debug("Skipped item on fallback in %s:%d", __name__, 277)
+                logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 277)
                 continue
     return {"query": query, "matches_count": len(hits), "matches": hits}
 
@@ -447,7 +447,7 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
             try:
                 total_raster_bytes += os.path.getsize(fpath)
             except OSError:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 449)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 449)
             candidates.append((fpath, stem, grp_parts, True))
 
     top_grp = str(args.get("root_group_name") or "").strip()
@@ -541,7 +541,7 @@ def _export_to_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str
             try:
                 os.remove(out_path)
             except OSError:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 540)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 540)
 
         for idx, lyr in enumerate(layers):
             if not is_vector_layer(lyr):

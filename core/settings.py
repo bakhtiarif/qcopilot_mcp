@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Thread-Safe Isolated QgsSettings Persistence Store for Q-Copilot (`QCopilot/Agent`).
+Thread-Safe Isolated QgsSettings Persistence Store for Q-Copilot MCP (`QCopilotMCP/Agent`).
 
 Thread-Safety Guarantee:
 - Pre-warms an in-memory Python dictionary (`self._cache`) on the Main Qt Thread during initialization.
@@ -24,7 +24,7 @@ _SETTINGS_LOCK = threading.RLock()
 
 
 class SettingsStore:
-    GROUP = "QCopilot/Agent"
+    GROUP = "QCopilotMCP/Agent"
     LEGACY_GROUP = "MCPQiu/Agent"
 
     def __init__(self) -> None:
@@ -83,7 +83,7 @@ class SettingsStore:
                         _MEM_FALLBACK[full_k] = val
                         return val
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 84)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 84)
             return default
 
     def set(self, key: str, value: Any) -> None:
@@ -94,7 +94,7 @@ class SettingsStore:
                 try:
                     self._qgs.setValue(full_k, value)
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
 
     @property
     def provider_profiles(self) -> list[ProviderProfile]:
@@ -107,7 +107,7 @@ class SettingsStore:
                     if out:
                         return out
             except ValueError:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 108)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 108)
         defaults = default_provider_profiles()
         self.save_provider_profiles(defaults)
         return defaults

@@ -94,7 +94,7 @@ def detect_qgis_theme() -> ThemePalette:
             if lum < 132:
                 return DARK_THEME
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
     return LIGHT_THEME
 
 

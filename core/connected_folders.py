@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Clean-Room Connected Folders Manager & Cross-Platform Security Boundary for Q-Copilot.
+Clean-Room Connected Folders Manager & Cross-Platform Security Boundary for Q-Copilot MCP.
 
 Supports Windows drive letters (`C:\\...`, `D:\\...`), Windows UNC shares (`\\\\NAS\\GIS\\...`),
 macOS, and Linux, while strictly blocking access outside active Connected Folders and
@@ -246,7 +246,7 @@ def resolve_in_connected_folders(
         return (
             "",
             None,
-            "No active Connected Folders. Click 'Folders' on the Q-Copilot start screen (or inside the '+' menu) to connect and enable a folder first.",
+            "No active Connected Folders. Click 'Folders' on the Q-Copilot MCP start screen (or inside the '+' menu) to connect and enable a folder first.",
         )
 
     text = str(raw_path or "").strip()

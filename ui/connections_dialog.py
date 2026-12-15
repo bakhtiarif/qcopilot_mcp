@@ -129,12 +129,12 @@ class QuickRegisterServiceDialog(QDialog):
 
 class BrowserConnectionsDialog(QDialog):
     """
-    Modal governance manager opened via the `Data` button on the Q-Copilot start screen and `+` menu.
+    Modal governance manager opened via the `Data` button on the Q-Copilot MCP start screen and `+` menu.
     """
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Q-Copilot — QGIS Browser Data & Database Connections")
+        self.setWindowTitle("Q-Copilot MCP — QGIS Browser Data & Database Connections")
         self.resize(840, 500)
         self._store = ConnectedSourceStore(settings)
         self._entries: list[BrowserConnectionEntry] = []
@@ -142,7 +142,7 @@ class BrowserConnectionsDialog(QDialog):
 
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Q-Copilot automatically detects connections configured in your QGIS Browser Panel "
+            "Q-Copilot MCP automatically detects connections configured in your QGIS Browser Panel "
             "(PostgreSQL/PostGIS, MS SQL Server, Oracle, GeoPackage/SpatiaLite, STAC, WMS/WMTS, WCS, "
             "WFS / OGC API - Features, Vector/XYZ Tiles, ArcGIS REST, Cloud, 3D Scenes, SensorThings).\n"
             "• Credentials stay securely inside QGIS (`QgsAuthManager` / Windows Trusted Auth) and are NEVER sent to the AI.\n"

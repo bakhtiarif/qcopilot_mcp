@@ -367,7 +367,7 @@ class UserMessageBubble(QFrame):
 
 class AssistantMessageCard(QFrame):
     """
-    Displays anti-slop Q-Copilot responses with selectable rich Markdown,
+    Displays anti-slop Q-Copilot MCP responses with selectable rich Markdown,
     contextual right-click `Quote ke Input` / `Kerjakan Ini` actions, and
     up to 2 conditional, project-grounded clickable Next-Action Chips.
     """
@@ -477,7 +477,7 @@ class AssistantMessageCard(QFrame):
         try:
             self._body.setSelection(0, len(self._body.text()))
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 442)
+            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 442)
 
     def _fast_streaming_preview(self) -> str:
         txt = self._raw_text
@@ -750,7 +750,7 @@ class ToolExecutionCard(QFrame):
                         self._img_lbl.setPixmap(pm)
                         self._img_lbl.setVisible(True)
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 627)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 627)
 
 
 class ApprovalRequestCard(QFrame):
@@ -815,7 +815,7 @@ class ApprovalRequestCard(QFrame):
 
 
 class AskUserQuestionCard(QFrame):
-    """Interactive multiple-choice + free-text clarification card when Q-Copilot calls `ask_user`."""
+    """Interactive multiple-choice + free-text clarification card when Q-Copilot MCP calls `ask_user`."""
 
     answer_submitted = pyqtSignal(str, str)
 

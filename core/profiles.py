@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Multi-Provider AI Profile Management, Secret Redaction, and Endpoint Validation for Q-Copilot.
+Multi-Provider AI Profile Management, Secret Redaction, and Endpoint Validation for Q-Copilot MCP.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def validate_base_url(base_url: str) -> str | None:
         if ip.is_link_local or str(ip) == "100.100.100.200":
             return "Link-local / cloud metadata IP addresses are blocked for security."
     except ValueError:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 81)
+        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 81)
     return None
 
 
@@ -140,7 +140,7 @@ class ProviderProfile:
         if key:
             headers["Authorization"] = f"Bearer {key}"
         if self.provider_kind == "openrouter" or "openrouter.ai" in self.base_url.lower():
-            headers["X-Title"] = "Q-Copilot for QGIS"
+            headers["X-Title"] = "Q-Copilot MCP for QGIS"
         return headers
 
     def to_dict(self) -> dict[str, Any]:

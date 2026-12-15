@@ -1,6 +1,6 @@
-# Q-Copilot for QGIS
+# Q-Copilot MCP for QGIS
 
-**Q-Copilot** (`q_copilot`) is a standalone, cross-platform multi-provider geospatial AI copilot for **QGIS 3.28 – 4.99** (Qt5 & Qt6) on **Windows, macOS, and Linux**, distributed under `GPL-2.0-or-later` with **zero mandatory external `pip` dependencies**.
+**Q-Copilot MCP** (`q_copilot_mcp`), a fork of Q-Copilot with a built-in local MCP server, is a standalone, cross-platform multi-provider geospatial AI copilot for **QGIS 3.28 – 4.99** (Qt5 & Qt6) on **Windows, macOS, and Linux**, distributed under `GPL-2.0-or-later` with **zero mandatory external `pip` dependencies**.
 
 ## Key Capabilities
 - **Multi-Provider AI & Image Vision**: Direct OpenAI-compatible SSE streaming to OpenRouter, Google Gemini, OpenAI, and local/LAN Ollama, LM Studio, or vLLM gateways with zero third-party cloud relay or telemetry.
@@ -10,8 +10,8 @@
 
 ## Installation
 1. In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**.
-2. Select `q_copilot.zip` and click **Install Plugin**.
-3. Open **Q-Copilot** from the toolbar or **Plugins -> Q-Copilot**, click **API Profiles**, and configure your preferred LLM endpoint and model.
+2. Select `q_copilot_mcp.zip` and click **Install Plugin**.
+3. Open **Q-Copilot MCP** from the toolbar or **Plugins -> Q-Copilot MCP**, click **API Profiles**, and configure your preferred LLM endpoint and model.
 
 ## Authorship & Acknowledgments
 - Authored and maintained by **Bakhtiar Arif**, developed with AI-assisted engineering and human geospatial review.

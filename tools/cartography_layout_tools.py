@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 Cartographic Styling, Halo Labeling, Visual Map Rendering (`Image Vision`),
-Automated Print Layout Composer, and 3D Tiles Tools for Q-Copilot.
+Automated Print Layout Composer, and 3D Tiles Tools for Q-Copilot MCP.
 """
 
 from __future__ import annotations
@@ -164,7 +164,7 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
 
     proj = QgsProject.instance()
     mgr = proj.layoutManager()
-    name = str(args.get("name") or "Q-Copilot Map").strip()
+    name = str(args.get("name") or "Q-Copilot MCP Map").strip()
     iface_chk = getattr(qgis.utils, "iface", None)
     existing = mgr.layoutByName(name)
     if existing is not None:

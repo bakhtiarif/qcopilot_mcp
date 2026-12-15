@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-4 Universal Polymorphic QGIS Browser Connection Tools for Q-Copilot.
+4 Universal Polymorphic QGIS Browser Connection Tools for Q-Copilot MCP.
 
 Covers all 13 QGIS Browser families + Databases:
 - Databases (`postgres`, `mssql`, `oracle`, `spatialite`, `ogr`) with:
@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-_LOG = logging.getLogger("q_copilot")
+_LOG = logging.getLogger("q_copilot_mcp")
 
 from ..core.compat import add_layer_cartographic, is_vector_export_success, make_coord_transform, open_url_with_qgis_net, sync_canvas_after_layer_load
 from ..core.connected_sources import (
@@ -176,7 +176,7 @@ def _list_sources(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
         "total_discovered_in_qgis_browser": total_saved,
         "connections": [c.to_public_dict() for c in active],
         "note": (
-            "If a needed QGIS Browser connection is not listed above, ask the user to click 'Data' in Q-Copilot and check 'Active' next to that connection."
+            "If a needed QGIS Browser connection is not listed above, ask the user to click 'Data' in Q-Copilot MCP and check 'Active' next to that connection."
             if total_saved > len(active)
             else ""
         ),
@@ -360,14 +360,14 @@ def _inspect_catalog(args: dict[str, Any], settings: SettingsStore) -> dict[str,
                 try:
                     tbls = conn.tables(sch) if sch else conn.tables()
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Skipped item on fallback in %s:%d", __name__, 272)
+                    logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 272)
                     continue
                 for t in tbls:
                     crs_list = []
                     try:
                         crs_list = [c.authid() for c in (t.crsList() or []) if c.authid()]
                     except Exception:
-                        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 278)
+                        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 278)
                     tables_out.append({
                         "schema": t.schema() or None,
                         "table": t.tableName(),
@@ -523,7 +523,7 @@ def _load_connection_layer(args: dict[str, Any], settings: SettingsStore) -> dic
                 try:
                     lyr.loadDefaultStyle()
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 431)
+                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 431)
         except ImportError:
             return tool_error("QgsVectorTileLayer is unavailable in this QGIS build.")
 

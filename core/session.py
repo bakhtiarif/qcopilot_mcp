@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Clean-Room Multi-Provider SSE Streaming Agent Engine for Q-Copilot (`core/session.py`).
+Clean-Room Multi-Provider SSE Streaming Agent Engine for Q-Copilot MCP (`core/session.py`).
 
 Strict Thread-Safety Invariant (Zero Worker-Thread C++ SIP Access):
 - Background `_agent_loop` threads NEVER touch `qgis.core`, `qgis.gui`, `QgsProject`, `QgsSettings`,
@@ -57,7 +57,7 @@ _WORKER_PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_ove
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
-SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot, a senior GIS analyst, spatial engineer, and cartographer inside QGIS.
+SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot MCP, a senior GIS analyst, spatial engineer, and cartographer inside QGIS.
 1. Ground every action in `<qgis_project_context>`, `get_project_context`, and `get_layer_info` (geometry, CRS, extent, count, fields). Reason spatially (CRS, scale, topology, MAUP).
 2. Never run metric buffer/distance/area on geographic CRS (`EPSG:4326`); reproject to local UTM/Equal-Area first (`prepare_clean_layer` or `run_processing`) or use ellipsoidal measurements.
 3. Use registered structured tools exclusively (`run_processing`, `manage_layer_tree`, `set_layer_style`, etc.). For inactive specialist tools (GeoQC, cartography themes, GeoPackage export, workspace folders, browser/PostGIS/OGC, layouts, OSM/STAC), call `search_qgis_tools` + `enable_qgis_tools`. For niche PyQGIS tasks outside all tools, output a ready-to-paste QGIS Python Console snippet.
@@ -410,7 +410,7 @@ class QCopilotSession(QObject):
             try:
                 self._on_before_first_write(f"Before {tool_name}")
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 246)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 246)
 
         with self._lock:
             run_cancel_ev = self._active_cancels.get(run_id)
@@ -430,7 +430,7 @@ class QCopilotSession(QObject):
             if need_symbolic_qa:
                 sym_qa = inspect_cartographic_state()
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 261)
+            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 261)
 
         try:
             fresh_ctx = self._context_provider()
@@ -438,7 +438,7 @@ class QCopilotSession(QObject):
                 with self._lock:
                     self._latest_ctx_snapshot = fresh_ctx
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 269)
+            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 269)
 
         with self._lock:
             entry = self._waiters.get(tc_id)
@@ -661,7 +661,7 @@ class QCopilotSession(QObject):
             from ..tools.open_geodata_tools import prefetch_open_geodata
             return prefetch_open_geodata(tool_name, args, net_config=net_config)
         except Exception as exc:
-            logging.getLogger("q_copilot").debug("Worker prefetch skipped for %s: %s", tool_name, exc)
+            logging.getLogger("q_copilot_mcp").debug("Worker prefetch skipped for %s: %s", tool_name, exc)
             return None
 
     def _wait_on_main_preflight(self, tool_name: str, args: dict[str, Any], cancel_ev: threading.Event) -> dict[str, Any] | None:
@@ -1223,7 +1223,7 @@ class QCopilotSession(QObject):
             try:
                 detail = http_err.read().decode("utf-8", errors="replace")[:500]
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 848)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 848)
             if http_err.code in (400, 422) and "stream_options" in detail.lower():
                 fallback_body = {k: v for k, v in body.items() if k != "stream_options"}
                 resp = open_url_with_qgis_net(_make_req(fallback_body), timeout=240.0, net_config=net_config)
@@ -1271,7 +1271,7 @@ class QCopilotSession(QObject):
                 try:
                     chunk = json.loads(data_str)
                 except ValueError:
-                    logging.getLogger("q_copilot").debug("Skipped item on fallback in %s:%d", __name__, 878)
+                    logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 878)
                     continue
 
                 if isinstance(chunk.get("usage"), dict):

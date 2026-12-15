@@ -75,7 +75,7 @@ class ProviderBar(QFrame):
         self._vision_chk = QCheckBox("Image Vision", self)
         self._vision_chk.setToolTip(
             "When enabled, map renders and image attachments are sent visually.\n"
-            "When off (e.g. text-only cheap/local models), Q-Copilot automatically runs Symbolic Cartographic QA (~80 tokens)."
+            "When off (e.g. text-only cheap/local models), Q-Copilot MCP automatically runs Symbolic Cartographic QA (~80 tokens)."
         )
         self._vision_chk.toggled.connect(self._on_vision_toggled)
         layout.addWidget(self._vision_chk)
@@ -143,7 +143,7 @@ class ProviderProfilesDialog(QDialog):
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Q-Copilot — AI Provider Profiles & Custom Instructions")
+        self.setWindowTitle("Q-Copilot MCP — AI Provider Profiles & Custom Instructions")
         self.resize(760, 520)
         self._settings = settings
         self._profiles: list[ProviderProfile] = [
@@ -381,7 +381,7 @@ class ProviderProfilesDialog(QDialog):
 
     def _delete_current(self) -> None:
         if len(self._profiles) <= 1:
-            QMessageBox.information(self, "Q-Copilot", "At least one AI profile must remain.")
+            QMessageBox.information(self, "Q-Copilot MCP", "At least one AI profile must remain.")
             return
         row = self._list.currentRow()
         if 0 <= row < len(self._profiles):
@@ -484,7 +484,7 @@ class ProviderProfilesDialog(QDialog):
                 try:
                     detail = he.read().decode("utf-8", errors="replace")[:220]
                 except Exception:
-                    logging.getLogger("q_copilot").debug("HTTP error body read skipped in %s", __name__)
+                    logging.getLogger("q_copilot_mcp").debug("HTTP error body read skipped in %s", __name__)
                 msg = f"HTTP {he.code}: {scrub_secrets(detail or str(he.reason))}"
             except Exception as exc:
                 msg = f"Connection error: {scrub_secrets(str(exc))}"

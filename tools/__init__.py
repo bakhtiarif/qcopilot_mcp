@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Clean-Room Geospatial Tool Suite for Q-Copilot."""
+"""Clean-Room Geospatial Tool Suite for Q-Copilot MCP."""
 
 from __future__ import annotations
 

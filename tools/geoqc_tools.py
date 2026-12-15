@@ -2,7 +2,7 @@
 """
 GeoQC Spatial Quality Control, Indonesian Domain Presets, Safe Non-Destructive
 Topology/Road Repair, Batch Folder CRS/Datum Scanner & HTML Audit Report Suite
-for Q-Copilot (`tools/geoqc_tools.py`).
+for Q-Copilot MCP (`tools/geoqc_tools.py`).
 
 Adapted from and compatible with `GeoQC` v0.2.0 (`https://github.com/nandaisnanda/GeoQC`,
 PyPI `geoqc`, Copyright (c) 2026 Ananda Gunawan, MIT License — see `NOTICE.md`).
@@ -94,7 +94,7 @@ def _qgs_rep_xy(g: Any) -> tuple[float, float]:
             pt = pos.asPoint()
             return (float(pt.x()), float(pt.y()))
     except Exception:
-        logging.getLogger("q_copilot").debug("Fallback representative point in %s", __name__)
+        logging.getLogger("q_copilot_mcp").debug("Fallback representative point in %s", __name__)
     return (0.0, 0.0)
 
 
@@ -1098,7 +1098,7 @@ def audit_wkt_records(
                             continue
                         inter = g_i.intersection(g_j)
                     except Exception:
-                        logging.getLogger("q_copilot").debug("Overlap intersection skipped in %s", __name__)
+                        logging.getLogger("q_copilot_mcp").debug("Overlap intersection skipped in %s", __name__)
                         continue
                     if inter is not None and not inter.isEmpty() and float(inter.area()) > min_ov_area:
                         issues.append(_make_issue(
@@ -1144,7 +1144,7 @@ def audit_wkt_records(
                                     metric_value=float(hole_g.area()),
                                 ))
             except Exception:
-                logging.getLogger("q_copilot").debug("Gap unaryUnion skipped in %s", __name__)
+                logging.getLogger("q_copilot_mcp").debug("Gap unaryUnion skipped in %s", __name__)
 
         if p_cfg.get("check_must_not_intersect_ref") and reference_records is not None and poly_entries and not is_run_cancelled():
             ref_geoms: list[tuple[Any, Any]] = []
@@ -1174,7 +1174,7 @@ def audit_wkt_records(
                                 continue
                             inter = cg.intersection(rg)
                         except Exception:
-                            logging.getLogger("q_copilot").debug("Cross-layer intersection skipped in %s", __name__)
+                            logging.getLogger("q_copilot_mcp").debug("Cross-layer intersection skipped in %s", __name__)
                             continue
                         if inter is None or inter.isEmpty():
                             continue
@@ -1661,7 +1661,7 @@ def repair_wkt_records_safely(
                             candidates[idx] = cg
                             statuses[idx] = "repaired"
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Coverage difference skipped in %s", __name__)
+                    logging.getLogger("q_copilot_mcp").debug("Coverage difference skipped in %s", __name__)
 
         if gap_area_threshold > 0.0 and 2 <= len(poly_slots) <= 5000 and not is_run_cancelled():
             try:
@@ -1684,7 +1684,7 @@ def repair_wkt_records_safely(
                                     candidates[best_i] = candidates[best_i].combine(hole)
                                     statuses[best_i] = "repaired"
             except Exception:
-                logging.getLogger("q_copilot").debug("Coverage gap fill skipped in %s", __name__)
+                logging.getLogger("q_copilot_mcp").debug("Coverage gap fill skipped in %s", __name__)
 
     if rmode == "roads" and not is_run_cancelled():
         snap_tol = max(0.01, float(road_snap_tolerance))
@@ -1849,7 +1849,7 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
         ".clean{color:#15803d;font-weight:500;font-size:13px;margin:4px 0;}"
         "</style></head><body>"
         f"<h1>{html.escape(title)}</h1>"
-        f"<div class='sub'>Q-Copilot × GeoQC Spatial Quality Audit · Dibuat {html.escape(ts)}</div>"
+        f"<div class='sub'>Q-Copilot MCP × GeoQC Spatial Quality Audit · Dibuat {html.escape(ts)}</div>"
         f"{crs_block}{''.join(cards_html)}"
         "</body></html>"
     )
@@ -1904,7 +1904,7 @@ def _extract_planar_records_from_qgis_layer(
             try:
                 g_copy.transform(xf_fwd)
             except Exception:
-                logging.getLogger("q_copilot").debug("Forward transform fallback in %s", __name__)
+                logging.getLogger("q_copilot_mcp").debug("Forward transform fallback in %s", __name__)
         recs.append({"id": feat.id(), "qgeom": g_copy, "wkt": "", "attrs": attrs_list})
     return recs, work_crs, xf_back
 
@@ -1958,7 +1958,7 @@ def _create_qc_issues_pin_layer(
             try:
                 g.transform(xf_back)
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 1900)
+                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 1900)
         f = QgsFeature(flds)
         f.setGeometry(g)
         f.setAttributes([
@@ -2122,7 +2122,7 @@ def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -
                 try:
                     g_out.transform(xf_back)
                 except Exception:
-                    logging.getLogger("q_copilot").debug("Inverse transform fallback in %s", __name__)
+                    logging.getLogger("q_copilot_mcp").debug("Inverse transform fallback in %s", __name__)
             f.setGeometry(g_out)
         f.setAttributes(list(r_item.get("attrs") or []) + [str(r_item.get("repair_status") or "unchanged")])
         new_feats.append(f)
