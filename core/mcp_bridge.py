@@ -208,7 +208,7 @@ class McpBridge(QObject):
             return tool_error(
                 f"Tool `{name}` changes data, but Q-Copilot MCP is in Ask (read-only) mode.",
                 code="READ_ONLY_MODE",
-                suggestion="Ask the user to switch the permission mode in Plugins > Q-Copilot MCP > MCP Server to Careful or Autopilot.",
+                suggestion="Ask the user to switch the permission mode in Plugins > Q-Copilot MCP > Connect AI Agents to Careful or Autopilot.",
             )
 
         try:

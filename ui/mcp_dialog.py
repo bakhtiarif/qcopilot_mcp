@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""MCP Server settings & client-configuration dialog for Q-Copilot MCP (`ui/mcp_dialog.py`)."""
+"""MCP Server dialog: server status, permission mode, and one-click agent setup (`ui/mcp_dialog.py`)."""
 
 from __future__ import annotations
 
 import html
-import json
 import os
-import shutil
-import sys
 from typing import Any, Protocol
 
 from qgis.PyQt.QtCore import QTimer
@@ -17,9 +14,9 @@ from qgis.PyQt.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -29,18 +26,25 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..core import client_setup
 from ..core.compat import qt_enum
 from ..core.settings import SettingsStore
 from .theme import build_dock_stylesheet, detect_qgis_theme
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "mcp_stdio_bridge.py")
-SERVER_KEY = "qgis"
+BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "mcp_stdio_bridge.py").replace("\\", "/")
 PERMISSION_MODES = (
     ("ask", "Ask: read-only, every change is refused"),
     ("careful", "Careful: approve each change in a QGIS dialog (recommended)"),
     ("autopilot", "Autopilot: run changes without asking (checkpoint still captured)"),
 )
+_STATUS_TEXT = {
+    client_setup.NOT_FOUND: ("○", "#9CA3AF", "Not detected on this computer"),
+    client_setup.NOT_CONNECTED: ("○", "#D97706", "Not connected yet"),
+    client_setup.OUTDATED: ("◐", "#D97706", "Registered with another port: click Reconnect"),
+    client_setup.CONNECTED: ("●", "#16A34A", "Connected"),
+    client_setup.UNKNOWN: ("?", "#DC2626", "Config file could not be read"),
+}
 
 
 class McpController(Protocol):
@@ -51,108 +55,31 @@ class McpController(Protocol):
     def apply_mcp(self, enabled: bool, port: int) -> tuple[bool, str]: ...
 
 
-def _python_command() -> str:
-    """Best-effort system Python for the stdio bridge (any Python 3.8+ works)."""
-    is_win = sys.platform.startswith("win")
-    names = ("python", "py", "python3") if is_win else ("python3", "python")
-    # Scan PATH ourselves: inside QGIS the bundled interpreter comes first, but it usually needs
-    # QGIS's environment (PYTHONHOME etc.) and fails when an MCP client launches it directly.
-    for folder in os.environ.get("PATH", "").split(os.pathsep):
-        if not folder or "WindowsApps" in folder:  # skip the Microsoft Store stub
-            continue
-        for name in names:
-            found = shutil.which(name, path=folder)
-            if not found:
-                continue
-            low = found.lower()
-            if "qgis" in low or "osgeo4w" in low or ".app/contents" in low:
-                continue
-            return found.replace("\\", "/")
-    # Not found from inside QGIS: a bare name is resolved later by the client's own PATH.
-    return "python" if is_win else "python3"
-
-
-def build_client_snippets(port: int, token: str) -> dict[str, str]:
-    url = f"http://127.0.0.1:{port}/mcp"
-    py = _python_command()
-    bridge = BRIDGE_SCRIPT.replace("\\", "/")
-
-    claude = (
-        "# Option A - direct HTTP (recommended). Run in a terminal:\n"
-        f'claude mcp add --transport http --scope user {SERVER_KEY} {url} --header "Authorization: Bearer {token}"\n\n'
-        "# Option B - via the stdio bridge:\n"
-        f'claude mcp add --scope user {SERVER_KEY} --env QCOPILOT_MCP_TOKEN={token} -- "{py}" "{bridge}" --port {port}\n\n'
-        "# Check:  claude mcp list   (QGIS must be open with the server enabled)\n"
-    )
-
-    codex = (
-        "# Add to ~/.codex/config.toml  (Windows: %USERPROFILE%\\.codex\\config.toml)\n"
-        f"[mcp_servers.{SERVER_KEY}]\n"
-        f"command = {json.dumps(py)}\n"
-        f"args = [{json.dumps(bridge)}, \"--port\", \"{port}\"]\n"
-        f"env = {{ QCOPILOT_MCP_TOKEN = {json.dumps(token)} }}\n"
-        "startup_timeout_sec = 20\n"
-        "# long enough to click Allow in the QGIS approval dialog\n"
-        "tool_timeout_sec = 900\n"
-    )
-
-    antigravity_http = {"mcpServers": {SERVER_KEY: {"serverUrl": url, "headers": {"Authorization": f"Bearer {token}"}}}}
-    antigravity_stdio = {
-        "mcpServers": {
-            SERVER_KEY: {
-                "command": py,
-                "args": [bridge, "--port", str(port)],
-                "env": {"QCOPILOT_MCP_TOKEN": token},
-            }
-        }
-    }
-    antigravity = (
-        "// Antigravity: Agent panel > ... > MCP Servers > Manage MCP Servers > View raw config\n"
-        "// (mcp_config.json). Merge ONE of these into \"mcpServers\".\n\n"
-        "// Option A - direct HTTP:\n"
-        f"{json.dumps(antigravity_http, indent=2)}\n\n"
-        "// Option B - stdio bridge (use if your build does not send custom headers):\n"
-        f"{json.dumps(antigravity_stdio, indent=2)}\n"
-    )
-
-    generic = (
-        f"Endpoint:   {url}\n"
-        "Transport:  Streamable HTTP (JSON responses)\n"
-        f"Header:     Authorization: Bearer {token}\n\n"
-        f"stdio:      {py} \"{bridge}\" --port {port}\n"
-        f"            with env QCOPILOT_MCP_TOKEN={token}\n\n"
-        "MCP Inspector:  npx @modelcontextprotocol/inspector  -> Transport 'Streamable HTTP',\n"
-        "                URL above, add the Authorization header.\n"
-    )
-    return {"Claude Code": claude, "Codex CLI": codex, "Antigravity": antigravity, "Other / Inspector": generic}
-
-
 class McpServerDialog(QDialog):
     def __init__(self, controller: McpController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._ctl = controller
         self._settings = controller.settings
-        self.setWindowTitle("Q-Copilot MCP — Local MCP Server for external agents")
+        self.setWindowTitle("Q-Copilot MCP — Connect AI agents to QGIS")
         self.setMinimumWidth(640)
-        self.resize(720, 620)
-        pal = detect_qgis_theme()
-        self._pal = pal
-        self.setStyleSheet(build_dock_stylesheet(pal))
+        self.resize(700, 600)
+        self._pal = detect_qgis_theme()
+        self.setStyleSheet(build_dock_stylesheet(self._pal))
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 14)
         lay.setSpacing(10)
 
         intro = QLabel(
-            "Let external AI agents (Claude Code, Codex CLI, Antigravity, ...) operate this QGIS session "
-            "through the Model Context Protocol. The server listens on <b>127.0.0.1</b> only and requires the "
-            "token below. Whether agents may change data is set by the permission mode below.",
+            "AI agents such as <b>Antigravity</b>, <b>Claude Code</b> and <b>Codex</b> can work in this QGIS "
+            "session through the Model Context Protocol. Click <b>Connect</b> next to the agent you use. "
+            "The server only accepts connections from this computer.",
             self,
         )
         intro.setWordWrap(True)
         lay.addWidget(intro)
 
-        # --- status card
+        # --- server status
         card = QFrame(self)
         card.setObjectName("CardFrame")
         c_lay = QVBoxLayout(card)
@@ -162,9 +89,8 @@ class McpServerDialog(QDialog):
         c_lay.addWidget(self._lbl_status)
         lay.addWidget(card)
 
-        # --- settings row
         row = QHBoxLayout()
-        self._chk_enabled = QCheckBox("Enable MCP server (also starts with QGIS)", self)
+        self._chk_enabled = QCheckBox("Run the MCP server (starts with QGIS)", self)
         self._chk_enabled.setChecked(self._settings.mcp_enabled)
         row.addWidget(self._chk_enabled, 1)
         row.addWidget(QLabel("Port:", self))
@@ -177,9 +103,8 @@ class McpServerDialog(QDialog):
         row.addWidget(btn_apply)
         lay.addLayout(row)
 
-        # --- permission mode
         p_row = QHBoxLayout()
-        p_row.addWidget(QLabel("Permission mode:", self))
+        p_row.addWidget(QLabel("What may agents change?", self))
         self._cb_perm = QComboBox(self)
         for key, label in PERMISSION_MODES:
             self._cb_perm.addItem(label, key)
@@ -188,120 +113,148 @@ class McpServerDialog(QDialog):
         p_row.addWidget(self._cb_perm, 1)
         lay.addLayout(p_row)
 
-        # --- token row
-        t_row = QHBoxLayout()
-        t_row.addWidget(QLabel("Token:", self))
-        self._ed_token = QLineEdit(self._settings.mcp_token, self)
-        self._ed_token.setReadOnly(True)
-        self._ed_token.setEchoMode(qt_enum(QLineEdit, "EchoMode.Password", "Password"))
-        t_row.addWidget(self._ed_token, 1)
-        btn_show = QPushButton("Show", self)
-        btn_show.setCheckable(True)
-        btn_show.toggled.connect(self._toggle_token)
-        t_row.addWidget(btn_show)
-        btn_copy_tok = QPushButton("Copy", self)
-        btn_copy_tok.clicked.connect(lambda: self._copy(self._ed_token.text()))
-        t_row.addWidget(btn_copy_tok)
-        btn_regen = QPushButton("Regenerate", self)
-        btn_regen.clicked.connect(self._regenerate)
-        t_row.addWidget(btn_regen)
-        lay.addLayout(t_row)
+        # --- one-click agent setup
+        lay.addWidget(QLabel("<b>Connect an AI agent</b>", self))
+        agents = QFrame(self)
+        agents.setObjectName("CardFrame")
+        grid = QGridLayout(agents)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(12)
+        self._client_rows: dict[str, tuple[QLabel, QPushButton]] = {}
+        for i, client in enumerate(client_setup.CLIENTS):
+            grid.addWidget(QLabel(f"<b>{html.escape(client.title)}</b>", agents), i, 0)
+            lbl = QLabel(agents)
+            grid.addWidget(lbl, i, 1)
+            btn = QPushButton("Connect", agents)
+            btn.clicked.connect(lambda _=False, c=client: self._connect(c))
+            grid.addWidget(btn, i, 2)
+            self._client_rows[client.key] = (lbl, btn)
+        grid.setColumnStretch(1, 1)
+        lay.addWidget(agents)
 
-        # --- client snippets
-        lay.addWidget(QLabel("<b>Connect a client</b> (snippets include your token — keep them private):", self))
+        # --- manual setup (collapsed)
+        self._btn_manual = QPushButton("Show manual setup ▸", self)
+        self._btn_manual.setCheckable(True)
+        self._btn_manual.toggled.connect(self._toggle_manual)
+        lay.addWidget(self._btn_manual)
         self._tabs = QTabWidget(self)
-        self._snippet_edits: dict[str, QPlainTextEdit] = {}
+        self._tabs.setVisible(False)
         lay.addWidget(self._tabs, 1)
-        self._rebuild_snippets()
 
         b_row = QHBoxLayout()
         b_row.addStretch(1)
-        btn_copy = QPushButton("Copy snippet", self)
-        btn_copy.clicked.connect(self._copy_current_snippet)
-        b_row.addWidget(btn_copy)
+        self._btn_copy = QPushButton("Copy snippet", self)
+        self._btn_copy.setVisible(False)
+        self._btn_copy.clicked.connect(self._copy_current_snippet)
+        b_row.addWidget(self._btn_copy)
         btn_close = QPushButton("Close", self)
         btn_close.clicked.connect(self.accept)
         b_row.addWidget(btn_close)
         lay.addLayout(b_row)
 
+        self._rebuild_manual()
+        self._refresh_clients()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self._refresh_status)
         self._timer.start()
         self._refresh_status()
 
-    # ------------------------------------------------------------------
-    def _rebuild_snippets(self) -> None:
-        current = self._tabs.currentIndex()
-        self._tabs.clear()
-        self._snippet_edits.clear()
-        for title, text in build_client_snippets(self._spin_port.value(), self._ed_token.text()).items():
-            ed = QPlainTextEdit(self._tabs)
-            ed.setReadOnly(True)
-            ed.setPlainText(text)
-            self._snippet_edits[title] = ed
-            self._tabs.addTab(ed, title)
-        if current >= 0:
-            self._tabs.setCurrentIndex(current)
+    # ------------------------------------------------------------------ helpers
+    @property
+    def _port(self) -> int:
+        return self._settings.mcp_port
 
     def _refresh_status(self) -> None:
         st = self._ctl.mcp_status()
-        mode = self._settings.permission_mode
         if st.get("running"):
             clients = ", ".join(st.get("clients") or []) or "none yet"
-            last = st.get("last_call") or "-"
             text = (
-                f"<span style='color:{self._pal.accent};'><b>● Running</b></span> at <code>{html.escape(st.get('url', ''))}</code><br>"
-                f"Sessions: {st.get('sessions', 0)} ({html.escape(clients)}) · Tool calls: {st.get('calls', 0)} · Last: {html.escape(last)}<br>"
-                f"Permission mode: <b>{html.escape(mode)}</b> · Tools exposed: {st.get('tools', 0)}"
+                f"<span style='color:#16A34A;'><b>● Server running</b></span> at <code>{html.escape(st.get('url', ''))}</code><br>"
+                f"Agents connected now: {html.escape(clients)} · Tool calls: {st.get('calls', 0)} · "
+                f"Last: {html.escape(st.get('last_call') or '-')} · Tools: {st.get('tools', 0)}"
             )
         else:
-            err = st.get("error") or ""
-            text = "<b>○ Stopped</b>" + (f"<br><span style='color:#DC2626;'>{html.escape(err)}</span>" if err else "")
+            err = st.get("error") or "Tick “Run the MCP server” and click Apply."
+            text = f"<b>○ Server stopped</b><br><span style='color:#DC2626;'>{html.escape(err)}</span>"
         self._lbl_status.setText(text)
 
+    def _refresh_clients(self) -> None:
+        for client in client_setup.CLIENTS:
+            lbl, btn = self._client_rows[client.key]
+            try:
+                status = client.status(self._port)
+            except Exception:
+                status = client_setup.UNKNOWN
+            icon, color, text = _STATUS_TEXT.get(status, _STATUS_TEXT[client_setup.UNKNOWN])
+            lbl.setText(f"<span style='color:{color};'>{icon}</span> {html.escape(text)}")
+            btn.setText("Reconnect" if status in (client_setup.CONNECTED, client_setup.OUTDATED) else "Connect")
+
+    def _rebuild_manual(self) -> None:
+        current = self._tabs.currentIndex()
+        self._tabs.clear()
+        port = self._port
+        for client in client_setup.CLIENTS:
+            self._add_tab(client.title, client.manual(port))
+        self._add_tab("Other / stdio", client_setup.generic_manual(port, BRIDGE_SCRIPT))
+        if current >= 0:
+            self._tabs.setCurrentIndex(current)
+
+    def _add_tab(self, title: str, text: str) -> None:
+        ed = QPlainTextEdit(self._tabs)
+        ed.setReadOnly(True)
+        ed.setPlainText(text)
+        self._tabs.addTab(ed, title)
+
+    # ------------------------------------------------------------------ actions
+    def _connect(self, client: client_setup.ClientInfo) -> None:
+        if client.status(self._port) == client_setup.NOT_FOUND:
+            yes = qt_enum(QMessageBox, "StandardButton.Yes", "Yes")
+            no = qt_enum(QMessageBox, "StandardButton.No", "No")
+            ans = QMessageBox.question(
+                self,
+                "Q-Copilot MCP",
+                f"{client.title} was not detected on this computer.\nWrite its configuration anyway "
+                f"(useful if you install {client.title} later)?",
+                yes | no,
+                no,
+            )
+            if ans != yes:
+                return
+        try:
+            ok, msg = client.connect(self._port)
+        except Exception as exc:
+            ok, msg = False, f"{type(exc).__name__}: {exc}"
+        self._refresh_clients()
+        if ok:
+            QMessageBox.information(self, "Q-Copilot MCP", f"{msg}\n\nNext step: {client.after_connect_hint}")
+        else:
+            QMessageBox.warning(self, "Q-Copilot MCP", f"{msg}\n\nYou can also use “Show manual setup”.")
+
     def _apply(self) -> None:
+        old_port = self._port
         ok, msg = self._ctl.apply_mcp(self._chk_enabled.isChecked(), self._spin_port.value())
-        self._rebuild_snippets()
+        self._rebuild_manual()
+        self._refresh_clients()
         self._refresh_status()
         if not ok:
             QMessageBox.warning(self, "Q-Copilot MCP", msg)
+        elif self._port != old_port:
+            QMessageBox.information(self, "Q-Copilot MCP", "Port changed: click Reconnect for each agent you use.")
 
     def _on_perm_changed(self, _idx: int) -> None:
         self._settings.permission_mode = str(self._cb_perm.currentData() or "careful")
-        self._refresh_status()
 
-    def _toggle_token(self, show: bool) -> None:
-        mode = "EchoMode.Normal" if show else "EchoMode.Password"
-        self._ed_token.setEchoMode(qt_enum(QLineEdit, mode, mode.split(".")[1]))
-
-    def _regenerate(self) -> None:
-        yes = qt_enum(QMessageBox, "StandardButton.Yes", "Yes")
-        no = qt_enum(QMessageBox, "StandardButton.No", "No")
-        ans = QMessageBox.question(
-            self,
-            "Q-Copilot MCP",
-            "Generate a new token? Every configured client must be updated with the new snippet.",
-            yes | no,
-            no,
-        )
-        if ans != yes:
-            return
-        self._ed_token.setText(self._settings.regenerate_mcp_token())
-        if self._ctl.mcp_status().get("running"):
-            self._ctl.apply_mcp(True, self._spin_port.value())  # restart with the new token
-        self._rebuild_snippets()
-        self._refresh_status()
-
-    def _copy(self, text: str) -> None:
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(text)
+    def _toggle_manual(self, show: bool) -> None:
+        self._tabs.setVisible(show)
+        self._btn_copy.setVisible(show)
+        self._btn_manual.setText("Hide manual setup ▾" if show else "Show manual setup ▸")
 
     def _copy_current_snippet(self) -> None:
         ed = self._tabs.currentWidget()
-        if isinstance(ed, QPlainTextEdit):
-            self._copy(ed.toPlainText())
+        cb = QApplication.clipboard()
+        if isinstance(ed, QPlainTextEdit) and cb is not None:
+            cb.setText(ed.toPlainText())
 
     def done(self, result: int) -> None:  # noqa: D401 - Qt override
         self._timer.stop()

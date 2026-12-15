@@ -10,15 +10,16 @@ every Q-Copilot QGIS tool.
 This module deliberately imports nothing from `qgis` / Qt: all QGIS access goes through the
 `backend` object (see `core/mcp_bridge.py`), which marshals calls onto the main Qt thread.
 
-Security model:
-- Binds to `127.0.0.1` only.
-- Every request must carry `Authorization: Bearer <token>`.
-- `Host` must be a loopback name and any `Origin` must be loopback (DNS-rebinding defence).
+Security model (no token, so clients need zero configuration beyond the URL):
+- Binds to `127.0.0.1` only, so other machines cannot connect.
+- `Host` must be a loopback name and any `Origin` must be loopback. Web pages open in a browser
+  therefore cannot drive QGIS (DNS-rebinding / cross-site request defence).
+- What an agent may change is governed by the permission mode, the in-QGIS approval dialog,
+  and automatic checkpoints (see `core/mcp_bridge.py`).
 """
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import threading
@@ -215,7 +216,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     # Injected by McpHttpServer
     mcp: McpProtocol
-    token: str
 
     def log_message(self, fmt: str, *args: Any) -> None:  # silence stderr access log
         _LOG.debug("MCP HTTP " + fmt, *args)
@@ -252,11 +252,6 @@ class _Handler(BaseHTTPRequestHandler):
             if o_host not in _LOOPBACK_HOSTS:
                 self._send_status(403, "Forbidden origin")
                 return False
-        auth = str(self.headers.get("Authorization") or "")
-        supplied = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), self.token.encode("utf-8")):
-            self._send_status(401, "Missing or invalid bearer token", {"WWW-Authenticate": 'Bearer realm="q_copilot_mcp"'})
-            return False
         return True
 
     # ---- verbs --------------------------------------------------------------
@@ -301,11 +296,8 @@ class _Handler(BaseHTTPRequestHandler):
 class McpHttpServer:
     """Owns the listening socket and its background thread."""
 
-    def __init__(self, backend: McpBackend, *, token: str, port: int = 8765, host: str = "127.0.0.1") -> None:
-        if not token:
-            raise ValueError("An MCP bearer token is required")
+    def __init__(self, backend: McpBackend, *, port: int = 8765, host: str = "127.0.0.1") -> None:
         self.protocol = McpProtocol(backend)
-        self._token = token
         self._host = host
         self._port = int(port)
         self._httpd: ThreadingHTTPServer | None = None
@@ -326,7 +318,7 @@ class McpHttpServer:
     def start(self) -> None:
         if self.running:
             return
-        handler = type("_BoundHandler", (_Handler,), {"mcp": self.protocol, "token": self._token})
+        handler = type("_BoundHandler", (_Handler,), {"mcp": self.protocol})
         httpd = ThreadingHTTPServer((self._host, self._port), handler)
         httpd.daemon_threads = True
         self._httpd = httpd

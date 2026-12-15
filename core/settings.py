@@ -33,7 +33,7 @@ class SettingsStore:
         "permission_mode",
         "effort_level",
     )
-    OBSOLETE_KEYS = ("provider_profiles_json", "active_profile_id", "custom_instructions", "_migrated_v1")
+    OBSOLETE_KEYS = ("provider_profiles_json", "active_profile_id", "custom_instructions", "mcp_token", "_migrated_v1", "_migrated_v2")
 
     def __init__(self) -> None:
         self._qgs = None
@@ -49,7 +49,7 @@ class SettingsStore:
     def _migrate_legacy_once(self) -> None:
         if self._qgs is None or not is_main_qt_thread():
             return
-        flag_key = f"{self.GROUP}/_migrated_v2"
+        flag_key = f"{self.GROUP}/_migrated_v3"
         if str(self._qgs.value(flag_key, "") or "") == "1":
             return
         # Chat-only keys (LLM provider profiles hold API keys) never belong in the MCP plugin.
@@ -126,7 +126,7 @@ class SettingsStore:
     # ---- Local MCP server -------------------------------------------------------
     @property
     def mcp_enabled(self) -> bool:
-        return str(self.get("mcp_enabled", "false") or "false").strip().lower() in ("1", "true", "yes", "on")
+        return str(self.get("mcp_enabled", "true") or "true").strip().lower() in ("1", "true", "yes", "on")
 
     @mcp_enabled.setter
     def mcp_enabled(self, enabled: bool) -> None:
@@ -145,15 +145,9 @@ class SettingsStore:
         self.set("mcp_port", str(int(port)))
 
     @property
-    def mcp_token(self) -> str:
-        tok = str(self.get("mcp_token", "") or "").strip()
-        if not tok:
-            tok = self.regenerate_mcp_token()
-        return tok
+    def mcp_onboarded(self) -> bool:
+        return str(self.get("mcp_onboarded", "false") or "false").strip().lower() in ("1", "true", "yes", "on")
 
-    def regenerate_mcp_token(self) -> str:
-        import secrets
-
-        tok = secrets.token_urlsafe(32)
-        self.set("mcp_token", tok)
-        return tok
+    @mcp_onboarded.setter
+    def mcp_onboarded(self, done: bool) -> None:
+        self.set("mcp_onboarded", "true" if done else "false")

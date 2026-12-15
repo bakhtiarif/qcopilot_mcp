@@ -82,7 +82,7 @@ class QCopilotMcpPlugin:
         icon = self._plugin_icon()
         self.action_toggle = self._add_action(icon, "Q-Copilot MCP Server", self._on_toggle_server)
         self.action_toggle.setCheckable(True)
-        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "MCP Server (Claude Code / Codex / Antigravity)...", self._open_mcp)
+        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Connect AI Agents (Antigravity / Claude Code / Codex)...", self._open_mcp)
         self._add_action(make_vector_icon("folder", "#14B8A6", 18), "Connected Folders...", self._open_folders)
         self._add_action(make_vector_icon("database", "#14B8A6", 18), "QGIS Browser Data Connections...", self._open_connections)
         self.action_undo = self._add_action(make_vector_icon("undo", "#14B8A6", 18), "Undo last agent change", self._undo_last)
@@ -100,7 +100,13 @@ class QCopilotMcpPlugin:
         if self.settings.mcp_enabled:
             ok, msg = self._start_mcp()
             if not ok:
-                self._push_message(msg, warning=True)
+                self._push_message(msg, warning=True, with_button=True)
+            elif not self.settings.mcp_onboarded:
+                self.settings.mcp_onboarded = True
+                self._push_message(
+                    "Ready. Connect Antigravity, Claude Code or Codex to QGIS with one click.",
+                    with_button=True,
+                )
         self._sync_toggle()
 
     def unload(self) -> None:
@@ -132,11 +138,14 @@ class QCopilotMcpPlugin:
                 parent_window_provider=self._main_window,
             )
         port = self.settings.mcp_port
-        server = McpHttpServer(self.mcp_bridge, token=self.settings.mcp_token, port=port)
+        server = McpHttpServer(self.mcp_bridge, port=port)
         try:
             server.start()
         except OSError as exc:
-            self._mcp_error = f"Could not listen on 127.0.0.1:{port} ({exc}). Choose another port."
+            self._mcp_error = (
+                f"Port {port} is already in use (maybe another QGIS window runs Q-Copilot MCP). "
+                "Open Plugins > Q-Copilot MCP > Connect AI Agents, choose another port and click Apply."
+            )
             return False, self._mcp_error
         self.mcp_server = server
         self._mcp_error = ""
@@ -212,11 +221,24 @@ class QCopilotMcpPlugin:
     def _open_about(self) -> None:
         exec_dialog(AboutDialog(self._main_window()))
 
-    def _push_message(self, text: str, warning: bool = False) -> None:
+    def _push_message(self, text: str, warning: bool = False, with_button: bool = False) -> None:
         if self.iface is None:
             return
         try:
             bar = self.iface.messageBar()
-            (bar.pushWarning if warning else bar.pushInfo)(self.TITLE, text)
+            if not with_button:
+                (bar.pushWarning if warning else bar.pushInfo)(self.TITLE, text)
+                return
+            from qgis.core import Qgis
+            from qgis.PyQt.QtWidgets import QPushButton
+
+            from .core.compat import qt_enum
+
+            item = bar.createMessage(self.TITLE, text)
+            btn = QPushButton("Connect AI agents…" if not warning else "Open MCP settings…", item)
+            btn.clicked.connect(self._open_mcp)
+            item.layout().addWidget(btn)
+            level = qt_enum(Qgis, "MessageLevel.Warning" if warning else "MessageLevel.Info", "Warning" if warning else "Info")
+            bar.pushWidget(item, level, 0)
         except Exception:
             _LOG.debug("messageBar unavailable: %s", text)

@@ -10,9 +10,8 @@ Q-Copilot MCP HTTP endpoint running inside QGIS.
 Pure standard library; works with any Python 3.8+ (it does NOT need QGIS's Python).
 
 Usage:
-    python mcp_stdio_bridge.py [--port 8765] [--token TOKEN]
+    python mcp_stdio_bridge.py [--port 8765]
 Environment:
-    QCOPILOT_MCP_TOKEN  bearer token (alternative to --token, preferred)
     QCOPILOT_MCP_PORT   port (alternative to --port)
 """
 
@@ -27,7 +26,7 @@ import urllib.request
 
 NOT_RUNNING_HINT = (
     "Q-Copilot MCP is not reachable at {url}. Open QGIS, then in Plugins > Q-Copilot MCP > "
-    "MCP Server... enable the server (and check that port and token match this configuration)."
+    "Connect AI Agents... enable the server (and check that the port matches this configuration)."
 )
 
 
@@ -54,13 +53,10 @@ def _error_for(message: object, code: int, text: str) -> list:
 def main() -> int:
     ap = argparse.ArgumentParser(description="stdio <-> HTTP relay for the Q-Copilot MCP server inside QGIS")
     ap.add_argument("--port", type=int, default=int(os.environ.get("QCOPILOT_MCP_PORT") or 8765))
-    ap.add_argument("--token", default=os.environ.get("QCOPILOT_MCP_TOKEN") or "")
     ap.add_argument("--timeout", type=float, default=900.0, help="seconds to wait for one QGIS response")
     opts = ap.parse_args()
 
     url = f"http://127.0.0.1:{opts.port}/mcp"
-    if not opts.token:
-        _log("No token given: set QCOPILOT_MCP_TOKEN or pass --token (copy it from the MCP Server dialog in QGIS).")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never route localhost via a proxy
     session_id = ""
 
@@ -77,7 +73,6 @@ def main() -> int:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            "Authorization": f"Bearer {opts.token}",
         }
         if session_id:
             headers["Mcp-Session-Id"] = session_id
@@ -88,8 +83,7 @@ def main() -> int:
                 body = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:300]
-            hint = " Check QCOPILOT_MCP_TOKEN." if exc.code == 401 else ""
-            for err in _error_for(message, -32001, f"Q-Copilot MCP HTTP {exc.code}: {detail}{hint}"):
+            for err in _error_for(message, -32001, f"Q-Copilot MCP HTTP {exc.code}: {detail}"):
                 _write(err)
             continue
         except (urllib.error.URLError, OSError) as exc:
