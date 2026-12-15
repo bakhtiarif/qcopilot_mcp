@@ -25,7 +25,9 @@ _SETTINGS_LOCK = threading.RLock()
 
 class SettingsStore:
     GROUP = "QCopilotMCP/Agent"
-    LEGACY_GROUP = "MCPQiu/Agent"
+    # Earlier namespaces whose values are copied once (missing keys only) on first launch:
+    # the original Q-Copilot plugin, then its predecessor.
+    LEGACY_GROUPS = ("QCopilot/Agent", "MCPQiu/Agent")
 
     def __init__(self) -> None:
         self._qgs = None
@@ -44,15 +46,18 @@ class SettingsStore:
         flag_key = f"{self.GROUP}/_migrated_v1"
         if str(self._qgs.value(flag_key, "") or "") == "1":
             return
-        self._qgs.beginGroup(self.LEGACY_GROUP)
-        try:
-            keys = list(self._qgs.allKeys())
-        finally:
-            self._qgs.endGroup()
-        for k in keys:
-            dst = f"{self.GROUP}/{k}"
-            if not self._qgs.contains(dst):
-                self._qgs.setValue(dst, self._qgs.value(f"{self.LEGACY_GROUP}/{k}"))
+        for legacy in self.LEGACY_GROUPS:
+            self._qgs.beginGroup(legacy)
+            try:
+                keys = list(self._qgs.allKeys())
+            finally:
+                self._qgs.endGroup()
+            for k in keys:
+                if k.startswith("mcp_") or k.startswith("_migrated"):
+                    continue
+                dst = f"{self.GROUP}/{k}"
+                if not self._qgs.contains(dst):
+                    self._qgs.setValue(dst, self._qgs.value(f"{legacy}/{k}"))
         self._qgs.setValue(flag_key, "1")
 
     def _warm_cache_from_qgs(self) -> None:
@@ -193,3 +198,38 @@ class SettingsStore:
     @custom_instructions.setter
     def custom_instructions(self, text: str) -> None:
         self.set("custom_instructions", str(text or "").strip())
+
+    # ---- Local MCP server -------------------------------------------------------
+    @property
+    def mcp_enabled(self) -> bool:
+        return str(self.get("mcp_enabled", "false") or "false").strip().lower() in ("1", "true", "yes", "on")
+
+    @mcp_enabled.setter
+    def mcp_enabled(self, enabled: bool) -> None:
+        self.set("mcp_enabled", "true" if enabled else "false")
+
+    @property
+    def mcp_port(self) -> int:
+        try:
+            port = int(str(self.get("mcp_port", "8765") or "8765").strip())
+        except ValueError:
+            return 8765
+        return port if 1024 <= port <= 65535 else 8765
+
+    @mcp_port.setter
+    def mcp_port(self, port: int) -> None:
+        self.set("mcp_port", str(int(port)))
+
+    @property
+    def mcp_token(self) -> str:
+        tok = str(self.get("mcp_token", "") or "").strip()
+        if not tok:
+            tok = self.regenerate_mcp_token()
+        return tok
+
+    def regenerate_mcp_token(self) -> str:
+        import secrets
+
+        tok = secrets.token_urlsafe(32)
+        self.set("mcp_token", tok)
+        return tok

@@ -108,6 +108,28 @@ def _extract_images(value: Any, images_out: list[str], max_images: int = 3) -> A
     return value
 
 
+extract_images = _extract_images
+
+
+def needs_user_approval(
+    danger: str,
+    mode: str,
+    tool_name: str,
+    always_confirm: bool,
+    session_approved: set[str] | frozenset[str],
+) -> bool:
+    """Shared approval policy for the chat panel and the MCP server."""
+    if always_confirm:
+        return tool_name not in session_approved
+    if danger == "read":
+        return False
+    if mode == "autopilot":
+        return False
+    if tool_name in session_approved:
+        return False
+    return True
+
+
 _CTX_BLOCK_RE = re.compile(r"<qgis_project_context>[\s\S]*?</qgis_project_context>\s*", re.IGNORECASE)
 
 
@@ -569,15 +591,7 @@ class QCopilotSession(QObject):
         return SYSTEM_PROMPT_SPATIAL + extra
 
     def _needs_user_approval(self, danger: str, mode: str, tool_name: str, always_confirm: bool) -> bool:
-        if always_confirm:
-            return tool_name not in self._session_approved_tools
-        if danger == "read":
-            return False
-        if mode == "autopilot":
-            return False
-        if tool_name in self._session_approved_tools:
-            return False
-        return True
+        return needs_user_approval(danger, mode, tool_name, always_confirm, self._session_approved_tools)
 
     def _finalize_and_emit(
         self,

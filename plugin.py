@@ -6,6 +6,7 @@ Integrates `Q-Copilot MCP` into QGIS 3.28 - 4.99 (PyQt5 & PyQt6) across Windows 
 - Dockable panel (`QCopilotDock`) docked to the right area by default
 - Toolbar (`QCopilotToolbar`), Plugins menu (`Q-Copilot MCP`), and shortcut (`Ctrl+Shift+G`)
 - QGIS Locator filter (`geo <prompt>`) to trigger spatial commands directly from `Ctrl+K`
+- Optional local MCP server (`core/mcp_server.py` + `core/mcp_bridge.py`) for external agents
 """
 
 from __future__ import annotations
@@ -24,10 +25,13 @@ except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 
 from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
+from .core.mcp_bridge import McpBridge
+from .core.mcp_server import McpHttpServer
 from .core.settings import SettingsStore
 from .tools import build_default_registry
 from .ui.about_dialog import AboutDialog
 from .ui.dock_panel import QCopilotDock
+from .ui.mcp_dialog import McpServerDialog
 from .ui.theme import make_vector_icon
 
 
@@ -90,6 +94,10 @@ class QCopilotPlugin:
         self.action_data: QAction | None = None
         self.action_profiles: QAction | None = None
         self.action_about: QAction | None = None
+        self.action_mcp: QAction | None = None
+        self.mcp_bridge: McpBridge | None = None
+        self.mcp_server: McpHttpServer | None = None
+        self._mcp_error: str = ""
         self.locator_filter: QCopilotLocatorFilter | None = None
 
     def _plugin_icon(self) -> QIcon:
@@ -123,13 +131,16 @@ class QCopilotPlugin:
         self.action_about = QAction(make_vector_icon("info", "#14B8A6", 18), about_label, main_win)
         self.action_about.triggered.connect(self._open_about)
 
+        self.action_mcp = QAction(make_vector_icon("database", "#14B8A6", 18), "MCP Server (Claude Code / Codex / Antigravity)...", main_win)
+        self.action_mcp.triggered.connect(self._open_mcp)
+
         if self.iface is not None:
             self.toolbar = self.iface.addToolBar("Q-Copilot MCP")
             if self.toolbar is not None:
                 self.toolbar.setObjectName("QCopilotMCPToolbar")
                 self.toolbar.addAction(self.action_toggle)
 
-            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
+            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_mcp, self.action_about):
                 self.iface.addPluginToMenu(self.MENU_NAME, act)
 
             # Create and dock panel on the right side
@@ -142,6 +153,14 @@ class QCopilotPlugin:
                     self.iface.registerLocatorFilter(self.locator_filter)
                 except Exception:
                     self.locator_filter = None
+
+        if self.settings.mcp_enabled:
+            ok, msg = self._start_mcp()
+            if not ok and self.iface is not None:
+                try:
+                    self.iface.messageBar().pushWarning("Q-Copilot MCP", msg)
+                except Exception:
+                    logging.getLogger("q_copilot_mcp").debug("messageBar unavailable: %s", msg)
 
     def _ensure_dock(self, visible: bool = True) -> QCopilotDock:
         if self.dock is None:
@@ -185,11 +204,81 @@ class QCopilotPlugin:
         dlg = AboutDialog(main_win)
         exec_dialog(dlg)
 
+    # ------------------------------------------------------------------ MCP server
+    def _checkpoint_for_mcp(self, label: str) -> None:
+        dock = self._ensure_dock(visible=False)
+        dock._capture_auto_checkpoint(label)
+
+    def _main_window(self) -> Any:
+        return self.iface.mainWindow() if self.iface is not None else None
+
+    def _start_mcp(self) -> tuple[bool, str]:
+        self._stop_mcp()
+        if self.mcp_bridge is None:
+            self.mcp_bridge = McpBridge(
+                self.settings,
+                self.registry,
+                checkpoint_cb=self._checkpoint_for_mcp,
+                parent_window_provider=self._main_window,
+            )
+        port = self.settings.mcp_port
+        server = McpHttpServer(self.mcp_bridge, token=self.settings.mcp_token, port=port)
+        try:
+            server.start()
+        except OSError as exc:
+            self._mcp_error = f"Could not listen on 127.0.0.1:{port} ({exc}). Choose another port."
+            return False, self._mcp_error
+        self.mcp_server = server
+        self._mcp_error = ""
+        return True, f"MCP server running at {server.url}"
+
+    def _stop_mcp(self) -> None:
+        server, self.mcp_server = self.mcp_server, None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                logging.getLogger("q_copilot_mcp").debug("MCP server stop failed", exc_info=True)
+
+    def mcp_status(self) -> dict[str, Any]:
+        srv = self.mcp_server
+        if srv is None or not srv.running:
+            return {"running": False, "error": self._mcp_error}
+        proto = srv.protocol
+        return {
+            "running": True,
+            "url": srv.url,
+            "sessions": proto.session_count,
+            "clients": proto.client_names(),
+            "calls": proto.calls_total,
+            "last_call": proto.last_call,
+            "tools": len(self.mcp_bridge.list_tools()) if self.mcp_bridge is not None else 0,
+        }
+
+    def apply_mcp(self, enabled: bool, port: int) -> tuple[bool, str]:
+        self.settings.mcp_port = int(port)
+        self.settings.mcp_enabled = bool(enabled)
+        if not enabled:
+            self._stop_mcp()
+            self._mcp_error = ""
+            return True, "MCP server stopped"
+        return self._start_mcp()
+
+    def _open_mcp(self) -> None:
+        dlg = McpServerDialog(self, self._main_window())
+        exec_dialog(dlg)
+
     def _run_locator_prompt(self, prompt: str) -> None:
         dock = self._ensure_dock(visible=True)
         dock.submit_external_prompt(prompt)
 
     def unload(self) -> None:
+        self._stop_mcp()
+        if self.mcp_bridge is not None:
+            self.mcp_bridge.shutdown()
+            self.mcp_bridge.deleteLater()
+            self.mcp_bridge = None
+
         if self.locator_filter is not None and self.iface is not None and hasattr(self.iface, "deregisterLocatorFilter"):
             try:
                 self.iface.deregisterLocatorFilter(self.locator_filter)
@@ -211,7 +300,7 @@ class QCopilotPlugin:
             self.dock = None
 
         if self.iface is not None:
-            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
+            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_mcp, self.action_about):
                 if act is not None:
                     try:
                         self.iface.removePluginMenu(self.MENU_NAME, act)
