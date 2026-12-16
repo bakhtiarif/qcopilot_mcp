@@ -32,7 +32,7 @@ license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
     2.5.1
-    - GeoQC repair: the 5 m / 5% safety limits now apply in every mode, also after overlap removal, gap filling and road snapping; changes over the limit are rolled back and pinned in QC_Review, with the reasons returned to the agent
+    - GeoQC repair: the 5 m / 5 percent safety limits now apply in every mode, also after overlap removal, gap filling and road snapping; changes over the limit are rolled back and pinned in QC_Review, with the reasons returned to the agent
     - GeoQC audit: large enclosed gaps are flagged as possibly unloaded neighbouring regions instead of being suggested for automatic filling; agents are told to judge by the PASS/FAIL verdict, not the score alone
     - Panel: tighter and simpler (switch in the header, one-line server status, compact Agent and Permission rows); opens at a quarter of the Layers column height
     - Repository, homepage and tracker links point to github.com/bakhtiarif/qcopilot_mcp
