@@ -71,7 +71,7 @@ class McpServerDialog(QDialog):
         lay.setSpacing(10)
 
         intro = QLabel(
-            "AI agents such as <b>Antigravity</b>, <b>Claude Code</b> and <b>Codex</b> can work in this QGIS "
+            "AI agents such as <b>Antigravity</b> and <b>Claude Code</b> can work in this QGIS "
             "session through the Model Context Protocol. Click <b>Connect</b> next to the agent you use. "
             "The server only accepts connections from this computer.",
             self,

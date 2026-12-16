@@ -4,7 +4,7 @@ QGIS Plugin Lifecycle for Q-Copilot MCP (`plugin.py`).
 
 Q-Copilot MCP is a headless companion to the Q-Copilot chat plugin: it has no chat and no LLM of
 its own. It exposes the Q-Copilot QGIS tool suite to external agents (Antigravity, Claude Code,
-Codex CLI, ...) through a local Model Context Protocol server.
+...) through a local Model Context Protocol server.
 
 UI surface (QGIS 3.28 - 4.99, Qt5 & Qt6):
 - Toolbar icon: shows / hides the Q-Copilot MCP dock (checked = dock visible)
@@ -83,7 +83,7 @@ class QCopilotMcpPlugin:
     def initGui(self) -> None:
         self.action_panel = self._add_action(self._plugin_icon(), "Q-Copilot MCP Panel", self._toggle_dock)
         self.action_panel.setCheckable(True)
-        self.action_panel.setToolTip("Q-Copilot MCP — let AI agents (Antigravity, Claude Code, Codex) work in QGIS")
+        self.action_panel.setToolTip("Q-Copilot MCP — let AI agents (Antigravity, Claude Code) work in QGIS")
         self._add_action(make_vector_icon("layers", "#14B8A6", 18), "Move Panel under Layers", self._move_dock_under_layers)
         self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Server Settings…", self.open_settings)
         ver = get_plugin_metadata().get("version") or ""

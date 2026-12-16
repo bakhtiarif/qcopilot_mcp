@@ -3,7 +3,7 @@
 """
 Q-Copilot MCP stdio bridge.
 
-For MCP clients that launch servers as a subprocess over stdio (Codex CLI, Antigravity,
+For MCP clients that launch servers as a subprocess over stdio (Antigravity,
 Claude Desktop, ...). It relays newline-delimited JSON-RPC between stdin/stdout and the
 Q-Copilot MCP HTTP endpoint running inside QGIS.
 

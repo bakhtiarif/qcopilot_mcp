@@ -1,6 +1,6 @@
 # Q-Copilot MCP for QGIS
 
-**Q-Copilot MCP** (`q_copilot_mcp`) is a QGIS plugin that runs a local [Model Context Protocol](https://modelcontextprotocol.io) server inside QGIS. With it, external AI agents such as **Claude Code**, **OpenAI Codex CLI**, and **Google Antigravity** can operate your live QGIS session using the Q-Copilot spatial tool suite. It supports **QGIS 3.28 – 4.99** (Qt5 & Qt6) on Windows, macOS, and Linux, is licensed `GPL-2.0-or-later`, and needs **no `pip` dependencies**.
+**Q-Copilot MCP** (`q_copilot_mcp`) is a QGIS plugin that runs a local [Model Context Protocol](https://modelcontextprotocol.io) server inside QGIS. With it, external AI agents such as **Claude Code** and **Google Antigravity** can operate your live QGIS session using the Q-Copilot spatial tool suite. It supports **QGIS 3.28 – 4.99** (Qt5 & Qt6) on Windows, macOS, and Linux, is licensed `GPL-2.0-or-later`, and needs **no `pip` dependencies**.
 
 It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel and no LLM of its own, because the agent you connect *is* the AI. Both plugins can be installed side by side.
 
@@ -36,9 +36,9 @@ Notes:
 
 ## Quick start (no technical setup)
 1. **Install the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**, select `q_copilot_mcp.zip`, and click **Install Plugin**. The MCP server starts automatically.
-2. **Install your AI agent**, for example Google Antigravity, Claude Code, or Codex CLI.
+2. **Install your AI agent**, for example Google Antigravity or Claude Code.
 3. **Connect.** Click the **Q-Copilot MCP** toolbar icon. The panel opens under the **Layers** panel. Make sure the switch is **ON**, then click **Connect** next to your agent. No token, JSON editing, or Python install is needed.
-4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code or Codex, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
+4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
 
 ### The Q-Copilot MCP panel
 - **MCP server switch** (top right). ON means agents can reach QGIS; the line below shows the address, the number of tool calls since QGIS started, and a button to copy the URL. OFF stops the server immediately. The choice is remembered for the next QGIS start.
@@ -59,7 +59,6 @@ If you install the agent after the plugin, open the panel and click **Connect**.
 |---|---|---|
 | Antigravity | `~/.gemini/config/mcp_config.json` | `"qgis": { "url": "http://127.0.0.1:8765/mcp" }` |
 | Claude Code | user scope, via `claude mcp add --transport http --scope user qgis http://127.0.0.1:8765/mcp` | |
-| Codex CLI | `~/.codex/config.toml` | `[mcp_servers.qgis]` with `url = "http://127.0.0.1:8765/mcp"` |
 
 Other servers and settings in those files are kept, a `.bak` copy is written first, and a file that cannot be parsed is never overwritten. **Settings -> Show manual setup** shows the same snippets for copying by hand. For clients that only support stdio, use `mcp_stdio_bridge.py` (any Python 3.8+, standard library only).
 

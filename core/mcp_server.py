@@ -4,7 +4,7 @@ Zero-Dependency Local MCP Server for Q-Copilot MCP (`core/mcp_server.py`).
 
 Implements the Model Context Protocol (JSON-RPC 2.0 over Streamable HTTP, plain
 `application/json` responses) using only the Python standard library, so that external
-agents (Claude Code, OpenAI Codex CLI, Google Antigravity, MCP Inspector, ...) can call
+agents (Claude Code, Google Antigravity, MCP Inspector, ...) can call
 every Q-Copilot QGIS tool.
 
 This module deliberately imports nothing from `qgis` / Qt: all QGIS access goes through the

@@ -4,7 +4,7 @@ Q-Copilot MCP dock panel (`ui/mcp_panel.py`).
 
 Opened from the toolbar icon and docked under the QGIS Layers panel by default. It shows:
 - a large ON/OFF switch that starts/stops the local MCP server,
-- an AI agent dropdown (Antigravity, Claude Code, Codex, others) with each agent's status and a Connect button,
+- an AI agent dropdown (Antigravity, Claude Code, others) with each agent's status and a Connect button,
 - the Permission mode, a live activity log, and shortcuts (folders, data connections, settings, about).
 """
 

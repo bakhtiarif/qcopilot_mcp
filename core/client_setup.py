@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -123,65 +122,6 @@ def antigravity_manual(port: int) -> str:
     )
 
 
-# ---------------------------------------------------------------------------- Codex CLI
-def codex_config_path() -> Path:
-    return home_dir() / ".codex" / "config.toml"
-
-
-_TOML_TABLE_RE = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
-
-
-def _codex_block(port: int) -> str:
-    return f'[mcp_servers.{SERVER_KEY}]\nurl = "{mcp_url(port)}"\n'
-
-
-def _split_codex_qgis(text: str) -> "tuple[list[str], list[str] | None]":
-    """Returns (lines without the qgis server tables, qgis table lines or None)."""
-    kept: list[str] = []
-    qgis: list[str] | None = None
-    in_qgis = False
-    names = (f"mcp_servers.{SERVER_KEY}", f'mcp_servers."{SERVER_KEY}"')
-    for line in text.splitlines():
-        m = _TOML_TABLE_RE.match(line)
-        if m:
-            name = m.group(1).replace(" ", "")
-            in_qgis = any(name == n or name.startswith(n + ".") for n in names)
-            if in_qgis and qgis is None:
-                qgis = []
-        if in_qgis:
-            qgis.append(line)  # type: ignore[union-attr]
-        else:
-            kept.append(line)
-    return kept, qgis
-
-
-def codex_status(port: int) -> str:
-    path = codex_config_path()
-    if not path.parent.is_dir():
-        return NOT_FOUND
-    if not path.is_file():
-        return NOT_CONNECTED
-    _, qgis = _split_codex_qgis(path.read_text(encoding="utf-8-sig"))
-    if qgis is None:
-        return NOT_CONNECTED
-    return CONNECTED if any(mcp_url(port) in ln for ln in qgis) else OUTDATED
-
-
-def codex_connect(port: int) -> "tuple[bool, str]":
-    path = codex_config_path()
-    text = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
-    kept, _ = _split_codex_qgis(text)
-    body = "\n".join(kept).rstrip()
-    new_text = (body + "\n\n" if body else "") + _codex_block(port)
-    _backup(path)
-    _write_text(path, new_text)
-    return True, f"Codex CLI configured ({path})."
-
-
-def codex_manual(port: int) -> str:
-    return f"File: {codex_config_path()}\n\n" + _codex_block(port)
-
-
 # ---------------------------------------------------------------------------- Claude Code
 def _claude_cli() -> str:
     found = shutil.which("claude")
@@ -247,8 +187,6 @@ CLIENTS: "tuple[ClientInfo, ...]" = (
                "In Antigravity open Additional Options (...) > MCP Servers and refresh, or restart Antigravity."),
     ClientInfo("claude", "Claude Code", claude_status, claude_connect, claude_manual,
                "Start a new Claude Code session; `claude mcp list` should show qgis."),
-    ClientInfo("codex", "Codex CLI", codex_status, codex_connect, codex_manual,
-               "Start a new Codex session; `/mcp` should list qgis."),
 )
 
 
@@ -261,8 +199,6 @@ def identify_client(raw_name: str) -> "tuple[str, str]":
         return "antigravity", "Antigravity"
     if "claude" in low:
         return "claude", "Claude Code"
-    if "codex" in low:
-        return "codex", "Codex CLI"
     if "inspector" in low:
         return "other", "MCP Inspector"
     return "other", str(raw_name).strip()

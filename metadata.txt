@@ -3,14 +3,14 @@ name=Q-Copilot MCP
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.5.2
+description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
+version=2.5.3
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
-    Q-Copilot MCP is the MCP companion of the Q-Copilot chat plugin. It has no chat panel and no built-in LLM. Instead, it runs a local Model Context Protocol (MCP) server inside QGIS, so external agents such as Claude Code, OpenAI Codex CLI, and Google Antigravity can operate your live QGIS session. It runs on QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, with zero external pip dependencies.
+    Q-Copilot MCP is the MCP companion of the Q-Copilot chat plugin. It has no chat panel and no built-in LLM. Instead, it runs a local Model Context Protocol (MCP) server inside QGIS, so external agents such as Claude Code and Google Antigravity can operate your live QGIS session. It runs on QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, with zero external pip dependencies.
 
-    - One panel under the Layers panel: an ON/OFF switch for the server, which AI agents are connected right now, and Connect buttons for Antigravity, Claude Code, and Codex CLI. No token, JSON editing, or Python install is needed.
+    - One panel under the Layers panel: an ON/OFF switch for the server, which AI agents are connected right now, and Connect buttons for Antigravity and Claude Code. No token, JSON editing, or Python install is needed.
     - Local only: listens on 127.0.0.1 and rejects non-loopback Host/Origin headers, so web pages cannot drive QGIS. A pure-stdlib stdio bridge is included for stdio-only clients.
     - Works like a QGIS user: sees the active layer, selection and map view; edits features, runs the Field Calculator, changes Layer Properties, navigates the Map Canvas, and opens or saves projects, with edits kept undoable until saved.
     - User in control: Ask / Careful / Autopilot permission modes and an in-QGIS approval dialog for every change; PyQGIS code from agents is opened in the QGIS Python Console for you to review and run; the plugin never runs it itself.
@@ -29,8 +29,10 @@ deprecated=False
 server=False
 hasProcessingProvider=no
 license=GPL-2.0-or-later
-tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
+tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.5.3
+    - Codex CLI removed from the panel: no more Connect button, status or manual setup for Codex; Antigravity and Claude Code remain, and other MCP clients can still use the server address shown in Server Settings
     2.5.2
     - plugins.qgis.org compliance: run_pyqgis no longer executes code inside the plugin (no exec); it opens the code in a new tab of the QGIS Python Console editor and copies it to the clipboard, and the user reviews it and clicks Run Script
     - Cleaner code for the repository scanners: SHA-256 instead of SHA-1 for open data cache names, no ambiguous variable names, and the Claude Code connect command documented as a list-argument subprocess without a shell
