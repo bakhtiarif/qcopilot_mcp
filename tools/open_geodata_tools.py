@@ -24,6 +24,19 @@ BASEMAP_PRESETS: dict[str, tuple[str, str]] = {
     "carto_dark": ("CartoDB Dark Matter", f"{_HTTPS}basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png"),
     "esri_imagery": ("Esri World Imagery", f"{_HTTPS}server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}"),
     "opentopomap": ("OpenTopoMap", f"{_HTTPS}tile.opentopomap.org/{{z}}/{{x}}/{{y}}.png"),
+    "osm_humanitarian": ("OpenStreetMap Humanitarian (HOT)", f"{_HTTPS}a.tile.openstreetmap.fr/hot/{{z}}/{{x}}/{{y}}.png"),
+    "cyclosm": ("CyclOSM", f"{_HTTPS}a.tile-cyclosm.openstreetmap.fr/cyclosm/{{z}}/{{x}}/{{y}}.png"),
+}
+
+# Tile license / attribution shown to agents and stored in the layer metadata.
+BASEMAP_LICENSES: dict[str, str] = {
+    "osm_standard": "Open data: © OpenStreetMap contributors (ODbL); tile usage policy of the OSM Foundation applies",
+    "carto_light": "© OpenStreetMap contributors (ODbL), © CARTO; free for limited use under CARTO's terms",
+    "carto_dark": "© OpenStreetMap contributors (ODbL), © CARTO; free for limited use under CARTO's terms",
+    "esri_imagery": "NOT open data: proprietary Esri imagery, use is governed by the Esri terms of use",
+    "opentopomap": "Open data: © OpenStreetMap contributors, SRTM; map style © OpenTopoMap (CC-BY-SA)",
+    "osm_humanitarian": "Open data: © OpenStreetMap contributors (ODbL); tiles by Humanitarian OSM Team hosted by OSM France",
+    "cyclosm": "Open data: © OpenStreetMap contributors (ODbL); CyclOSM style, tiles hosted by OSM France",
 }
 
 
@@ -240,9 +253,18 @@ def _add_basemap_xyz(args: dict[str, Any]) -> dict[str, Any]:
     if not lyr.isValid():
         return tool_error(f"Failed loading XYZ basemap '{title}'.")
 
+    lic = "" if custom_url else BASEMAP_LICENSES.get(preset, "")
+    if lic:
+        md = lyr.metadata()
+        md.setLicenses([lic])
+        md.setRights([lic])
+        lyr.setMetadata(md)
     proj = QgsProject.instance()
     add_layer_cartographic(proj, lyr)
-    return {"status": "ok", "basemap": title, "layer_id": lyr.id(), "placed_at_bottom": True}
+    out = {"status": "ok", "basemap": title, "layer_id": lyr.id(), "placed_at_bottom": True}
+    if lic:
+        out["license"] = lic
+    return out
 
 
 def register_open_geodata_tools(registry: ToolRegistry) -> None:
@@ -312,11 +334,11 @@ def register_open_geodata_tools(registry: ToolRegistry) -> None:
         name="add_basemap_xyz",
         category="open_data",
         danger="write",
-        description="Add a reference XYZ basemap (`osm_standard`, `carto_light`, `carto_dark`, `esri_imagery`, `opentopomap`, or custom URL) automatically placed at the bottom of the QGIS Layer Tree.",
+        description="Add a reference XYZ basemap (open: `osm_standard`, `osm_humanitarian`, `cyclosm`, `opentopomap`, `carto_light`, `carto_dark`; proprietary: `esri_imagery`; or a custom URL) placed at the bottom of the Layers panel, with its license in the layer metadata.",
         parameters={
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "enum": ["osm_standard", "carto_light", "carto_dark", "esri_imagery", "opentopomap"], "description": "Basemap preset."},
+                "preset": {"type": "string", "enum": ["osm_standard", "osm_humanitarian", "cyclosm", "opentopomap", "carto_light", "carto_dark", "esri_imagery"], "description": "Basemap preset (esri_imagery is not open data)."},
                 "custom_xyz_url": {"type": "string", "description": "Optional custom `{z}/{x}/{y}` tile URL."},
                 "name": {"type": "string", "description": "Optional display name."},
             },

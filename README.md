@@ -11,6 +11,28 @@ It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel a
 - **Quality control**: GeoQC topology audits and safe geometry repair (overlaps, gaps, slivers, dangles, self-intersections, datum checks).
 - **Cartography and output**: ColorBrewer themes, labels, `render_map` (returns a PNG to the agent), print layouts, PDF/image export, and GeoPackage + SLD + ISO 19157-1 lineage bundles.
 - **Data access**: Connected Folders (Read-Only or Read & Write) and QGIS Browser connections you mark Active (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OAPIF, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, SensorThings), plus OSM Overpass, STAC search, and geocoding.
+- **Open data**: `open_data_catalog` lists ready-made open datasets and `load_open_dataset` downloads one, clipped to a layer, the map view, or a bounding box, and adds it with its license and attribution in the layer metadata (see below).
+
+## Open data sources
+| Source | What you get | License |
+|---|---|---|
+| geoBoundaries | Administrative boundaries, any country (Indonesia: ADM0–ADM2) | per level, e.g. ODbL / CC BY 3.0 IGO |
+| Copernicus DEM GLO-30 | 30 m elevation, clipped GeoTIFF | Copernicus DEM licence (free, attribution) |
+| ESA WorldCover 2020 / 2021 | 10 m land cover with the official class colours | CC BY 4.0 |
+| GHSL population (JRC) | Population grid 2020 etc., 1 km or 100 m | CC BY 4.0 |
+| USGS earthquakes | Events by date, magnitude and area | Public domain |
+| BMKG gempa | Latest Indonesian earthquakes (M5+, felt, latest) | BMKG open data, attribution |
+| Open-Meteo | Daily weather/climate for points or a grid over the area | CC BY 4.0 |
+| BIG / Ina-Geoportal (RBI) | Basemap and village/district/regency boundaries, as a map service or vector features | Indonesian government data, attribution |
+
+Basemaps from `add_basemap_xyz` (OSM, OSM Humanitarian, CyclOSM, …) also carry their license. Esri World Imagery is marked as **not open data**.
+
+Notes:
+- Big areas are refused with `AREA_TOO_LARGE`; zoom in or clip to a smaller layer.
+- Files go to an `output_folder` in a Connected Folder (Read & Write), or to the temp folder if none is given.
+- Raster tiles are read directly from the cloud (Cloud-Optimized GeoTIFF). GHSL tiles are downloaded once and cached in the temp folder. The 100 m tile is 15–50 MB, so the first download can take a few minutes.
+- The QGIS proxy settings (**Settings -> Options -> Network**) are used for every download.
+- WorldPop is not included because it is not reachable on every network. GHSL covers the same use.
 
 ## Quick start (no technical setup)
 1. **Install the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**, select `q_copilot_mcp.zip`, and click **Install Plugin**. The MCP server starts automatically.

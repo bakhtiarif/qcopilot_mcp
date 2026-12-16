@@ -37,7 +37,7 @@ LOG_TAG = "Q-Copilot MCP"
 
 # Tools that only make sense inside the built-in chat UI.
 HIDDEN_FROM_MCP = frozenset({"ask_user"})
-PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog"})
+PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog", "load_open_dataset"})
 OPEN_WORLD_TOOLS = PREFETCH_TOOLS | {"add_basemap_xyz", "connection_query_or_write", "connection_load_to_canvas"}
 CALL_TIMEOUT_SEC = 600.0
 MAX_TEXT_CHARS = 200_000
@@ -47,7 +47,7 @@ _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop session (live project, layers, map canvas, Processing, layouts, connected folders and QGIS Browser connections).
 1. Start with `get_project_context`, then `get_layer_info` for the layers involved (geometry, CRS, extent, feature count, fields). When the user refers to "this layer", "the selected features", "here" or what is on screen, call `get_user_context` (active layer, selection, Map Canvas view). Ground every statement in tool results.
 2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server's spatial pre-flight harness may reject or auto-heal unsafe calls; read its `_error`, `suggestion` and `_auto_healed` fields and adapt.
-3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools, `identify_at_point`, `measure`, `set_raster_style`, `manage_layer_style`). Use `run_pyqgis` only when no dedicated tool exists. Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
+3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools, `identify_at_point`, `measure`, `set_raster_style`, `manage_layer_style`). For open data (boundaries, DEM, land cover, population, earthquakes, weather, BIG Indonesia) call `open_data_catalog` then `load_open_dataset`, and cite the returned attribution. Use `run_pyqgis` only when no dedicated tool exists. Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
 4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. The Permission setting in the Q-Copilot MCP panel decides this: Ask = read-only, Careful = approve each change, Autopilot = no questions (`run_pyqgis` always asks).
 5. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with the user before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
 6. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one with the Folders / Data Connections buttons in the Q-Copilot MCP panel.
@@ -207,6 +207,11 @@ class McpBridge(QObject):
                 suggestion="Ask the user to change Permission in the Q-Copilot MCP panel to Careful or Autopilot.",
             )
 
+        if name == "load_open_dataset":  # area (layer / map view) and output folder need QGIS objects: resolve here
+            from ..tools.open_datasets import resolve_open_dataset_on_main
+
+            resolve_open_dataset_on_main(args, self._settings)
+
         try:
             pf = preflight_check_tool_call(name, args)  # may auto-heal `args` in place
         except Exception as exc:
@@ -266,6 +271,10 @@ class McpBridge(QObject):
                 from ..tools.browser_connection_tools import prefetch_connection_catalog
 
                 return prefetch_connection_catalog(args, self._settings, net_config=net_config)
+            if name == "load_open_dataset":
+                from ..tools.open_datasets import prefetch_open_dataset
+
+                return prefetch_open_dataset(args, net_config=net_config)
             from ..tools.open_geodata_tools import prefetch_open_geodata
 
             return prefetch_open_geodata(name, args, net_config=net_config)

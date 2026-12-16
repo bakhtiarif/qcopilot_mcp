@@ -9,6 +9,7 @@ from .browser_connection_tools import register_browser_connection_tools
 from .cartography_layout_tools import register_cartography_layout_tools
 from .editing_tools import register_editing_tools
 from .geoqc_tools import register_geoqc_tools
+from .open_datasets import register_open_dataset_tools
 from .open_geodata_tools import register_open_geodata_tools
 from .processing_tools import register_processing_tools
 from .qgis_desktop_tools import register_qgis_desktop_tools
@@ -30,4 +31,5 @@ def build_default_registry(settings: SettingsStore | None = None) -> ToolRegistr
     register_browser_connection_tools(reg, store)
     register_cartography_layout_tools(reg)
     register_open_geodata_tools(reg)
+    register_open_dataset_tools(reg, store)
     return reg

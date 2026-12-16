@@ -376,6 +376,11 @@ def humanize_tool_call(tool_name: str, args: dict[str, Any] | None = None, lang:
         params = a.get("parameters") if isinstance(a.get("parameters"), dict) else {}
         return _humanize_processing_alg(str(a.get("algorithm") or ""), params, str(a.get("output_name") or ""), is_id)
 
+    if tname == "open_data_catalog":
+        return "Membaca katalog data terbuka" if is_id else "Reading the open data catalog"
+    if tname == "load_open_dataset":
+        src = _short_name(a.get("source"), 30)
+        return f"Memuat data terbuka {src}" if is_id else f"Loading open dataset {src}"
     if tname == "identify_at_point":
         return "Identify Features di titik yang diminta" if is_id else "Identify Features at a point"
     if tname == "measure":

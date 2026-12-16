@@ -30,7 +30,7 @@ CAPABILITY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Project", ("get_project_context", "get_user_context", "new_project", "open_project", "save_project", "set_project_crs")),
     ("Map Canvas & View", ("set_map_view", "zoom_to_layer", "identify_at_point", "measure", "render_map",
                            "manage_bookmarks_and_themes", "configure_3d_tiles")),
-    ("Layers panel & Add Layer", ("list_layers", "get_layer_info", "add_data", "add_basemap_xyz", "manage_layer_tree",
+    ("Layers panel & Add Layer", ("list_layers", "get_layer_info", "add_data", "manage_layer_tree",
                                   "set_layer_visibility", "set_layer_properties")),
     ("Editing & Attribute Table", ("edit_features", "manage_layer_editing", "calculate_field", "manage_fields",
                                    "select_features", "get_features", "get_field_statistics", "evaluate_expression")),
@@ -45,7 +45,8 @@ CAPABILITY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
                            "workspace_manage_files", "workspace_load_to_canvas")),
     ("Browser: Databases & Web Services", ("connection_list_sources", "connection_inspect_catalog",
                                            "connection_load_to_canvas", "connection_query_or_write")),
-    ("Online Data", ("fetch_osm_overpass", "search_stac_catalog", "geocode", "reverse_geocode")),
+    ("Open Data", ("open_data_catalog", "load_open_dataset", "fetch_osm_overpass", "search_stac_catalog", "add_basemap_xyz",
+                   "geocode", "reverse_geocode")),
     ("Python Console", ("run_pyqgis",)),
 )
 _HIDDEN_TOOLS = frozenset({"ask_user"})
