@@ -85,6 +85,7 @@ class QCopilotMcpPlugin:
         self.action_panel = self._add_action(self._plugin_icon(), "Q-Copilot MCP Panel", self._toggle_dock)
         self.action_panel.setCheckable(True)
         self.action_panel.setToolTip("Q-Copilot MCP — let AI agents (Antigravity, Claude Code, Codex) work in QGIS")
+        self._add_action(make_vector_icon("layers", "#14B8A6", 18), "Move panel under Layers", self._move_dock_under_layers)
         self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Settings (port, manual agent setup)...", self.open_settings)
         ver = get_plugin_metadata().get("version") or ""
         self._add_action(make_vector_icon("info", "#14B8A6", 18), f"About Q-Copilot MCP (v{ver})..." if ver else "About Q-Copilot MCP...", self.open_about)
@@ -151,18 +152,59 @@ class QCopilotMcpPlugin:
         self.dock.visibilityChanged.connect(self._on_dock_visibility)
         if self.iface is None or mw is None:
             return
+        self._place_dock_under_layers()
+        self.dock.hide()
+        if self.settings.get("dock_placed", "false") != "true":
+            # At QGIS start-up the saved window layout is restored *after* plugins load and can move a
+            # brand-new dock; place it again once QGIS has finished initialising (first use only).
+            sig = getattr(self.iface, "initializationCompleted", None)
+            if sig is not None:
+                try:
+                    sig.connect(self._on_qgis_ready)
+                except (TypeError, RuntimeError):
+                    _LOG.debug("initializationCompleted not connectable")
+
+    def _place_dock_under_layers(self) -> bool:
+        """Docks the panel on the Layers panel's side, directly underneath it. Returns True on success."""
+        mw = self._main_window()
+        if self.dock is None or mw is None:
+            return False
         from qgis.PyQt.QtWidgets import QDockWidget
 
-        left = qt_enum(Qt, "DockWidgetArea.LeftDockWidgetArea", "LeftDockWidgetArea")
         vertical = qt_enum(Qt, "Orientation.Vertical", "Vertical")
         layers = mw.findChild(QDockWidget, "Layers")
         if layers is not None and not layers.isFloating():
-            # Same side as the Layers panel, stacked directly underneath it.
-            mw.addDockWidget(mw.dockWidgetArea(layers), self.dock)
-            mw.splitDockWidget(layers, self.dock, vertical)
-        else:
-            self.iface.addDockWidget(left, self.dock)
-        self.dock.hide()
+            area = mw.dockWidgetArea(layers)
+            self.dock.setFloating(False)
+            if mw.tabifiedDockWidgets(layers):
+                # Layers shares a tab group (e.g. with Browser): Qt would only add us as another tab,
+                # so append the panel at the bottom of that side instead, i.e. under the tab group.
+                mw.removeDockWidget(self.dock)
+                mw.addDockWidget(area, self.dock, vertical)
+            else:
+                mw.addDockWidget(area, self.dock)
+                mw.splitDockWidget(layers, self.dock, vertical)
+            return True
+        left = qt_enum(Qt, "DockWidgetArea.LeftDockWidgetArea", "LeftDockWidgetArea")
+        mw.addDockWidget(left, self.dock)
+        return False
+
+    def _on_qgis_ready(self) -> None:
+        try:
+            self.iface.initializationCompleted.disconnect(self._on_qgis_ready)
+        except (TypeError, RuntimeError, AttributeError):
+            pass
+        if self.dock is None:
+            return
+        visible = self.dock.isVisible()
+        if self._place_dock_under_layers():
+            self.settings.set("dock_placed", "true")
+        self._set_dock_visible(visible)
+
+    def _move_dock_under_layers(self) -> None:
+        if self._place_dock_under_layers():
+            self.settings.set("dock_placed", "true")
+        self._set_dock_visible(True)
 
     def _set_dock_visible(self, visible: bool) -> None:
         if self.dock is None:
