@@ -41,14 +41,14 @@ Notes:
 4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code or Codex, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
 
 ### The Q-Copilot MCP panel
-- **MCP server switch.** ON means agents can reach QGIS, and the panel shows the URL and the number of tool calls since QGIS started. OFF stops the server immediately. The choice is remembered for the next QGIS start.
+- **MCP server switch** (top right). ON means agents can reach QGIS; the line below shows the address, the number of tool calls since QGIS started, and a button to copy the URL. OFF stops the server immediately. The choice is remembered for the next QGIS start.
 - **AI agents.** A line names the agents connected right now. Pick an agent in the dropdown to see its status and, when needed, a **Connect** or **Reconnect** button. Each agent shows one status:
   - green *Active now* or *Connected*: the agent is talking to QGIS;
   - amber *Set up, waiting for the agent*: configured, so reload the agent;
   - grey *Not set up yet* or *Not installed*.
 
   Other MCP clients, such as MCP Inspector, are added to the dropdown by name.
-- **Permission.** *Read only* (Ask), *Change with my approval* (Careful, the default, with an approval dialog in QGIS for each change), or *Change without asking* (Autopilot).
+- **Permission.** *Ask* (read only), *Careful* (the default: an approval dialog in QGIS for each change), or *Autopilot* (no approval).
 - **Activity.** A live log of agents connecting and every tool that runs.
 - **Buttons.** Connected Folders, Data Connections, Server Settings (port and manual setup for other agents), and About. About lists every tool agents can use, grouped like the QGIS menus.
 

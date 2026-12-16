@@ -48,9 +48,9 @@ ACTIVE_WINDOW_SEC = 120      # an agent that talked to QGIS within 2 min is show
 IDLE_WINDOW_SEC = 3 * 3600   # older sessions still count as "Connected (idle)" for 3 h
 MAX_ACTIVITY = 200
 SHORT_PERMISSION_LABELS = {
-    "ask": "Read only (Ask)",
-    "careful": "Change with my approval (Careful)",
-    "autopilot": "Change without asking (Autopilot)",
+    "ask": "Ask · read only",
+    "careful": "Careful · approve each change",
+    "autopilot": "Autopilot · no approval",
 }
 
 _GREEN, _AMBER, _GREY, _RED = "#16A34A", "#D97706", "#9CA3AF", "#DC2626"
@@ -87,7 +87,7 @@ class ToggleSwitch(QAbstractButton):
         self.setSizePolicy(fixed, fixed)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(58, 30)
+        return QSize(42, 22)
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
         p = QPainter(self)
@@ -100,10 +100,10 @@ class ToggleSwitch(QAbstractButton):
             color = QColor(color.red(), color.green(), color.blue(), 110)
         p.setBrush(color)
         p.drawRoundedRect(track, track.height() / 2, track.height() / 2)
-        d = h - 8
-        x = w - d - 4 if self.isChecked() else 4
+        d = h - 6
+        x = w - d - 3 if self.isChecked() else 3
         p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(x, 4, d, d))
+        p.drawEllipse(QRectF(x, 3, d, d))
         p.end()
 
 
@@ -172,90 +172,88 @@ class McpDockPanel(_BaseDock):
         root = QWidget(self)
         root.setObjectName("QCopilotRoot")
         lay = QVBoxLayout(root)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+        align_v = qt_enum(Qt, "AlignmentFlag.AlignVCenter", "AlignVCenter")
 
-        # header
+        # header: logo, name, version and the server switch on one line
         head = QHBoxLayout()
+        head.setSpacing(6)
         logo = QLabel(root)
         icon_path = os.path.join(self._plugin_dir, "icons", "icon_64.png")
         if os.path.isfile(icon_path):
-            logo.setPixmap(QIcon(icon_path).pixmap(28, 28))
+            logo.setPixmap(QIcon(icon_path).pixmap(22, 22))
         head.addWidget(logo)
         ver = get_plugin_metadata().get("version") or ""
-        title = QLabel(f"<b style='font-size:14px;'>Q-Copilot MCP</b> <span style='color:{self._pal.text_muted};'>v{html.escape(ver)}</span>", root)
+        title = QLabel(f"<b>Q-Copilot MCP</b> <span style='color:{self._pal.text_muted};'>v{html.escape(ver)}</span>", root)
         head.addWidget(title, 1)
-        lay.addLayout(head)
-
-        # server card
-        server = QFrame(root)
-        server.setObjectName("McpCard")
-        s_lay = QGridLayout(server)
-        s_lay.setContentsMargins(12, 10, 12, 10)
-        s_lay.setHorizontalSpacing(10)
-        self._lbl_server = QLabel(server)
-        self._lbl_server.setWordWrap(True)
-        self._switch = ToggleSwitch(server)
+        self._switch = ToggleSwitch(root)
         self._switch.setToolTip("Start / stop the MCP server")
         self._switch.clicked.connect(self._on_switch)
-        s_lay.addWidget(QLabel("<b>MCP server</b>", server), 0, 0)
-        s_lay.addWidget(self._switch, 0, 1, 2, 1, qt_enum(Qt, "AlignmentFlag.AlignRight", "AlignRight"))
-        s_lay.addWidget(self._lbl_server, 1, 0)
-        self._btn_copy_url = QToolButton(server)
-        self._btn_copy_url.setText("Copy URL")
-        self._btn_copy_url.clicked.connect(self._copy_url)
-        s_lay.addWidget(self._btn_copy_url, 2, 0, 1, 2, qt_enum(Qt, "AlignmentFlag.AlignLeft", "AlignLeft"))
-        s_lay.setColumnStretch(0, 1)
-        lay.addWidget(server)
+        head.addWidget(self._switch, 0, align_v)
+        lay.addLayout(head)
 
-        # agents card: one dropdown instead of a row per agent
-        lay.addWidget(self._section("AI agents"))
-        agents = QFrame(root)
-        agents.setObjectName("McpCard")
-        a_lay = QVBoxLayout(agents)
-        a_lay.setContentsMargins(12, 8, 12, 10)
-        a_lay.setSpacing(6)
-        self._lbl_agents_summary = QLabel(agents)
+        # server status: one line, with a small Copy URL button
+        srv = QHBoxLayout()
+        srv.setSpacing(4)
+        self._lbl_server = QLabel(root)
+        self._lbl_server.setWordWrap(True)
+        srv.addWidget(self._lbl_server, 1)
+        self._btn_copy_url = QToolButton(root)
+        self._btn_copy_url.setIcon(make_vector_icon("copy", self._pal.accent, 14))
+        self._btn_copy_url.setIconSize(QSize(14, 14))
+        self._btn_copy_url.setAutoRaise(True)
+        self._btn_copy_url.setObjectName("McpFlat")
+        self._btn_copy_url.setToolTip("Copy server URL")
+        self._btn_copy_url.clicked.connect(self._copy_url)
+        srv.addWidget(self._btn_copy_url, 0, align_v)
+        lay.addLayout(srv)
+        self._lbl_agents_summary = QLabel(root)
         self._lbl_agents_summary.setWordWrap(True)
-        a_lay.addWidget(self._lbl_agents_summary)
-        self._cb_agent = QComboBox(agents)
+        lay.addWidget(self._lbl_agents_summary)
+
+        line = QFrame(root)
+        line.setObjectName("McpLine")
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+
+        # agent and permission rows
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        grid.addWidget(QLabel("Agent", root), 0, 0)
+        self._cb_agent = QComboBox(root)
         self._cb_agent.setToolTip("Choose an AI agent to see its status and connect it to QGIS")
         for client in client_setup.CLIENTS:
             self._cb_agent.addItem(_dot_icon(_GREY), client.title, client.key)
         self._cb_agent.activated.connect(self._on_agent_picked)
-        a_lay.addWidget(self._cb_agent)
-        row = QHBoxLayout()
-        self._lbl_agent_status = QLabel(agents)
-        self._lbl_agent_status.setWordWrap(True)
-        row.addWidget(self._lbl_agent_status, 1)
-        self._btn_agent = QPushButton("Connect", agents)
+        grid.addWidget(self._cb_agent, 0, 1)
+        self._btn_agent = QPushButton("Connect", root)
         self._btn_agent.clicked.connect(self._connect_selected)
-        row.addWidget(self._btn_agent, 0, qt_enum(Qt, "AlignmentFlag.AlignVCenter", "AlignVCenter"))
-        a_lay.addLayout(row)
-        lay.addWidget(agents)
-
-        # permission mode
-        perm_row = QHBoxLayout()
-        perm_row.addWidget(QLabel("Permission:", root))
+        grid.addWidget(self._btn_agent, 0, 2)
+        self._lbl_agent_status = QLabel(root)
+        self._lbl_agent_status.setWordWrap(True)
+        grid.addWidget(self._lbl_agent_status, 1, 1, 1, 2)
+        grid.addWidget(QLabel("Permission", root), 2, 0)
         self._cb_perm = QComboBox(root)
         for key, _label in PERMISSION_MODES:
             self._cb_perm.addItem(SHORT_PERMISSION_LABELS.get(key, key), key)
         self._cb_perm.setToolTip("Ask = read-only · Careful = approve each change in QGIS · Autopilot = no questions")
         self._cb_perm.currentIndexChanged.connect(self._on_perm_changed)
-        perm_row.addWidget(self._cb_perm, 1)
-        lay.addLayout(perm_row)
+        grid.addWidget(self._cb_perm, 2, 1, 1, 2)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
 
-        # activity
-        lay.addWidget(self._section("Activity"))
+        # activity log
         self._activity = QListWidget(root)
         self._activity.setObjectName("McpActivity")
-        self._activity.setMinimumHeight(80)
-        self._activity.setAlternatingRowColors(True)
+        self._activity.setMinimumHeight(60)
+        self._activity.setToolTip("Activity: agents connecting and every tool that runs")
         lay.addWidget(self._activity, 1)
 
         # footer shortcuts
         foot = QHBoxLayout()
-        foot.setSpacing(4)
+        foot.setSpacing(2)
         for icon, tip, slot in (
             ("folder", "Connected Folders — choose which folders agents may read/write", self._ctl.open_folders),
             ("database", "QGIS Browser Data Connections — choose which databases/services agents may use", self._ctl.open_connections),
@@ -263,8 +261,10 @@ class McpDockPanel(_BaseDock):
             ("info", "About Q-Copilot MCP", self._ctl.open_about),
         ):
             b = QToolButton(root)
-            b.setIcon(make_vector_icon(icon, self._pal.accent, 18))
-            b.setIconSize(QSize(18, 18))
+            b.setIcon(make_vector_icon(icon, self._pal.accent, 16))
+            b.setIconSize(QSize(16, 16))
+            b.setAutoRaise(True)
+            b.setObjectName("McpFlat")
             b.setToolTip(tip)
             b.clicked.connect(slot)
             foot.addWidget(b)
@@ -274,17 +274,14 @@ class McpDockPanel(_BaseDock):
         self.setWidget(root)
         self._root = root
 
-    def _section(self, text: str) -> QLabel:
-        lbl = QLabel(text.upper(), self)
-        lbl.setStyleSheet(f"color:{self._pal.text_muted}; font-size:10.5px; font-weight:600; letter-spacing:0.5px;")
-        return lbl
-
     def apply_theme(self) -> None:
         t = self._pal
         self._root.setStyleSheet(build_dock_stylesheet(t) + f"""
-            QFrame#McpCard {{ background-color: {t.surface}; border: 1px solid {t.border}; border-radius: 10px; }}
+            QFrame#McpLine {{ background-color: {t.border}; border: none; }}
+            QToolButton#McpFlat {{ background: transparent; border: none; padding: 3px; border-radius: 4px; }}
+            QToolButton#McpFlat:hover {{ background-color: {t.surface_alt}; }}
             QListWidget#McpActivity {{ background-color: {t.surface}; alternate-background-color: {t.surface_alt};
-                border: 1px solid {t.border}; border-radius: 8px; color: {t.text}; font-size: 11.5px; }}
+                border: 1px solid {t.border}; border-radius: 6px; color: {t.text_muted}; font-size: 11px; }}
         """)
 
     # ------------------------------------------------------------------ refresh
@@ -304,15 +301,17 @@ class McpDockPanel(_BaseDock):
         self._switch.update()
         self._btn_copy_url.setVisible(running)
         if running:
+            addr = str(st.get("url", "")).replace("http://", "").replace("/mcp", "")
             self._lbl_server.setText(
-                f"{_dot(_GREEN)} <b>ON</b> · <code>{html.escape(st.get('url', ''))}</code><br>"
-                f"<span style='color:{self._pal.text_muted};'>{_calls(st.get('calls', 0))} since QGIS started</span>"
+                f"{_dot(_GREEN)} <b>ON</b> <span style='color:{self._pal.text_muted};'>· {html.escape(addr)}"
+                f" · {_calls(st.get('calls', 0))}</span>"
             )
+            self._lbl_server.setToolTip(f"{st.get('url', '')} · {_calls(st.get('calls', 0))} since QGIS started")
             self.setWindowTitle("Q-Copilot MCP — ON")
         else:
             err = st.get("error") or ""
             self._lbl_server.setText(
-                f"{_dot(_GREY)} <b>OFF</b> · agents cannot reach QGIS"
+                f"{_dot(_GREY)} <b>OFF</b> <span style='color:{self._pal.text_muted};'>· agents cannot reach QGIS</span>"
                 + (f"<br><span style='color:{_RED};'>{html.escape(err)}</span>" if err else "")
             )
             self.setWindowTitle("Q-Copilot MCP — OFF")
@@ -392,12 +391,10 @@ class McpDockPanel(_BaseDock):
             self._cb_agent.setCurrentIndex(self._cb_agent.findData(best))
 
         active = [st["title"] for st in state.values() if st["rank"] <= 1]
-        if active:
-            self._lbl_agents_summary.setText(f"{_dot(_GREEN)} Connected: <b>{html.escape(', '.join(active))}</b>")
-        elif not running:
-            self._lbl_agents_summary.setText(f"{_dot(_GREY)} Server is OFF")
-        else:
-            self._lbl_agents_summary.setText(f"{_dot(_AMBER)} No agent connected yet")
+        self._lbl_agents_summary.setText(
+            f"{_dot(_GREEN)} Connected: <b>{html.escape(', '.join(active))}</b>" if active else ""
+        )
+        self._lbl_agents_summary.setVisible(bool(active))
         self._show_selected_agent()
 
     def _show_selected_agent(self) -> None:
