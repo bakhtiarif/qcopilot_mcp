@@ -62,7 +62,81 @@ If you install the agent after the plugin, open the panel and click **Connect**.
 
 Other servers and settings in those files are kept, a `.bak` copy is written first, and a file that cannot be parsed is never overwritten. **Settings -> Show manual setup** shows the same snippets for copying by hand. For clients that only support stdio, use `mcp_stdio_bridge.py` (any Python 3.8+, standard library only).
 
-### Building the ZIP / development
+### Manual setup
+Use this when **Connect** is not possible, for example when the agent runs on a locked-down machine. The examples use the default port `8765`; if you changed the port in **Server Settings**, use yours.
+
+**Antigravity**: edit `~/.gemini/config/mcp_config.json` (Windows: `C:\Users\<you>\.gemini\config\mcp_config.json`). A complete file with only the QGIS server:
+
+```json
+{
+  "mcpServers": {
+    "qgis": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+If the file already lists other servers, add only the `"qgis"` entry inside the existing `"mcpServers"` object and keep the others:
+
+```json
+{
+  "mcpServers": {
+    "some-other-server": {
+      "command": "npx",
+      "args": ["-y", "some-other-server"]
+    },
+    "qgis": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Then open **Additional Options (...) -> MCP Servers** in Antigravity and refresh, or restart Antigravity. `qgis` should appear in the list.
+
+**Claude Code**: run once in a terminal:
+
+```bash
+claude mcp add --transport http --scope user qgis http://127.0.0.1:8765/mcp
+claude mcp list        # qgis should be listed as connected while QGIS runs
+```
+
+To use it in one project only, put a `.mcp.json` file in the project folder instead:
+
+```json
+{
+  "mcpServers": {
+    "qgis": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+To remove it again: `claude mcp remove qgis --scope user`.
+
+**Other MCP clients**: point them to `http://127.0.0.1:8765/mcp` (Streamable HTTP, no authentication header). For stdio-only clients, run `python mcp_stdio_bridge.py --port 8765` as the server command.
+
+## Troubleshooting
+| Symptom | Cause and fix |
+|---|---|
+| The agent shows no `qgis` tools, or says it cannot reach port 8765 | Agents connect to MCP servers when they start and do not retry. Start QGIS, check that the panel switch is **ON**, then start (or restart) the agent. Check with `claude mcp list` or Antigravity's **MCP Servers** page. |
+| The agent's own shell test (for example `curl` run by the agent) says the port is closed, but the panel shows the server running | Some agents run shell commands in a sandbox without network access, so their test fails even though the server works. Trust the agent's MCP server list and the panel's **Activity** log instead. |
+| Panel: "Port 8765 is already in use" | Another QGIS window with Q-Copilot MCP, or another program, uses that port. Close it, or pick another port in **Server Settings**, then click **Reconnect** for each agent so its config gets the new port. |
+| Agent status stays amber: *Set up, waiting for the agent* | The config is written but the agent has not loaded it yet. Reload the agent (see Quick start step 4). |
+| Agent status: *Config file could not be read* | The agent's config file is not valid JSON, so **Connect** refuses to overwrite it. Fix the file (or restore its `.bak` copy) and click **Connect** again, or use [Manual setup](#manual-setup). |
+| A tool call hangs, then fails with `QGIS_TIMEOUT` | An approval dialog is waiting in QGIS, possibly behind another window. Answer it; calls give up after 10 minutes. |
+| Tools fail with `READ_ONLY_MODE` | **Permission** is set to *Ask* (read only). Choose *Careful* or *Autopilot* in the panel. |
+| Tools fail with `USER_DENIED` | You clicked **Deny** in the approval dialog. Tell the agent what to do instead. |
+| File or project tools fail with `PATH_NOT_ALLOWED` | Agents only reach folders you connect. Add the folder with **Connected Folders** in the panel (Read-Only or Read & Write). |
+| `run_pyqgis` "worked" but nothing changed | It only opens the code in the QGIS Python Console editor. Review it and click **Run Script**. |
+| The agent sits behind a corporate proxy | Add `127.0.0.1,localhost` to `NO_PROXY`. |
+
+For details, open **View -> Panels -> Log Messages -> Q-Copilot MCP** in QGIS.
+
+## Building the ZIP / development
 - Tests: `tests/test_geoqc.py` runs with QGIS's Python (for example `python-qgis-ltr.bat tests\test_geoqc.py`). The `tests` folder is left out of the ZIP.
 - Build: `git archive --format=zip --prefix=q_copilot_mcp/ -o ../q_copilot_mcp.zip HEAD`. Keep the ZIP **outside** the source folder.
 - Never link the source folder into a QGIS profile's `python/plugins` folder (junction or symlink). Installing a ZIP or uninstalling there deletes the linked folder's contents.
