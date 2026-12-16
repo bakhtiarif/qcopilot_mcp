@@ -392,7 +392,7 @@ def humanize_tool_call(tool_name: str, args: dict[str, Any] | None = None, lang:
         return f"Layer Style ({act}) pada {lyr or 'layer aktif'}" if is_id else f"Layer Style ({act}) on {lyr or 'active layer'}"
     if tname == "run_pyqgis":
         purpose = _short_name(a.get("purpose"), 80)
-        return f"Python Console: {purpose}" if purpose else "Menjalankan kode PyQGIS" if is_id else "Python Console: running PyQGIS code"
+        return (f"Membuka kode di Python Console: {purpose}" if purpose else "Membuka kode PyQGIS di Python Console") if is_id else (f"Python Console: {purpose}" if purpose else "Opening PyQGIS code in the Python Console")
     if tname == "get_user_context":
         return "Membaca layer aktif, seleksi & tampilan peta" if is_id else "Reading active layer, selection and map view"
     if tname == "set_map_view":

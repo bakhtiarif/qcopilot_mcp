@@ -468,15 +468,15 @@ def _manage_layer_editing(args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action") or "status").strip().lower()
     proj = _project()
     if action == "status" and not args.get("layer"):
-        rows = [{"layer": l.name(), **_edit_summary(l)} for l in proj.mapLayers().values() if is_vector_layer(l) and l.isEditable()]
+        rows = [{"layer": lyr.name(), **_edit_summary(lyr)} for lyr in proj.mapLayers().values() if is_vector_layer(lyr) and lyr.isEditable()]
         return {"layers_in_editing_mode": rows}
     if action in ("save", "rollback") and bool(args.get("all_layers", False)):
         done, failed = [], []
-        for l in proj.mapLayers().values():
-            if is_vector_layer(l) and l.isEditable():
-                ok = l.commitChanges() if action == "save" else l.rollBack()
-                (done if ok else failed).append(l.name() if ok else {"layer": l.name(), "errors": [str(e) for e in l.commitErrors()][:5]})
-                _refresh(l)
+        for lyr_ in proj.mapLayers().values():
+            if is_vector_layer(lyr_) and lyr_.isEditable():
+                ok = lyr_.commitChanges() if action == "save" else lyr_.rollBack()
+                (done if ok else failed).append(lyr_.name() if ok else {"layer": lyr_.name(), "errors": [str(e) for e in lyr_.commitErrors()][:5]})
+                _refresh(lyr_)
         res: dict[str, Any] = {"status": "ok" if not failed else "partial", "action": action, "layers": done}
         if failed:
             res["failed"] = failed
@@ -740,7 +740,7 @@ def _unsaved_work() -> list[str]:
     empty_new = not proj.fileName() and not proj.mapLayers()
     if proj.isDirty() and not empty_new:  # an empty unsaved project only holds CRS/title: nothing to lose
         issues.append("the project has unsaved changes")
-    edited = [l.name() for l in proj.mapLayers().values() if is_vector_layer(l) and l.isEditable() and l.isModified()]
+    edited = [lyr_.name() for lyr_ in proj.mapLayers().values() if is_vector_layer(lyr_) and lyr_.isEditable() and lyr_.isModified()]
     if edited:
         issues.append(f"layers with unsaved edits: {', '.join(edited[:8])}")
     return issues
@@ -748,9 +748,9 @@ def _unsaved_work() -> list[str]:
 
 def _discard_work() -> None:
     proj = _project()
-    for l in proj.mapLayers().values():
-        if is_vector_layer(l) and l.isEditable():
-            l.rollBack()
+    for lyr_ in proj.mapLayers().values():
+        if is_vector_layer(lyr_) and lyr_.isEditable():
+            lyr_.rollBack()
     proj.setDirty(False)
 
 
@@ -781,7 +781,7 @@ def _save_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
     if not ok:
         return tool_error(f"Could not save the project: {proj.error()}", code="SAVE_FAILED")
     out: dict[str, Any] = {"status": "ok", "project_file": proj.fileName()}
-    pending = [l.name() for l in proj.mapLayers().values() if is_vector_layer(l) and l.isEditable() and l.isModified()]
+    pending = [lyr_.name() for lyr_ in proj.mapLayers().values() if is_vector_layer(lyr_) and lyr_.isEditable() and lyr_.isModified()]
     if pending:
         out["note"] = ("Saving the project does not save layer edits. Still pending: " + ", ".join(pending[:8])
                        + ". Use manage_layer_editing(action='save').")

@@ -81,7 +81,7 @@ def capabilities_html(registry: Any, accent: str, muted: str) -> str:
                          f"<span style='color:{muted};'>({len(rows)})</span></p><ul style='margin:0 0 0 -18px;'>{''.join(rows)}</ul>")
     head = (f"<p style='margin:0;'><b>{len(used)} tools</b> available to connected agents. Any other QGIS feature "
             f"(plugins, layout items, temporal controller, mesh…) is reachable through <code>run_pyqgis</code>, "
-            f"which always asks for approval.</p>")
+            f"which opens the code in the QGIS Python Console for you to review and run.</p>")
     return head + "".join(parts)
 
 

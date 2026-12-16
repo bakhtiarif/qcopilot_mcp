@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.5.1
+version=2.5.2
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -13,7 +13,7 @@ about=
     - One panel under the Layers panel: an ON/OFF switch for the server, which AI agents are connected right now, and Connect buttons for Antigravity, Claude Code, and Codex CLI. No token, JSON editing, or Python install is needed.
     - Local only: listens on 127.0.0.1 and rejects non-loopback Host/Origin headers, so web pages cannot drive QGIS. A pure-stdlib stdio bridge is included for stdio-only clients.
     - Works like a QGIS user: sees the active layer, selection and map view; edits features, runs the Field Calculator, changes Layer Properties, navigates the Map Canvas, and opens or saves projects, with edits kept undoable until saved.
-    - User in control: Ask / Careful / Autopilot permission modes and an in-QGIS approval dialog for every change; PyQGIS code from agents is always shown and approved first.
+    - User in control: Ask / Careful / Autopilot permission modes and an in-QGIS approval dialog for every change; PyQGIS code from agents is opened in the QGIS Python Console for you to review and run; the plugin never runs it itself.
     - Gold-Standard Spatial Harness: local UTM and Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP aggregation, DE-9IM predicates, ColorBrewer 2.0 cartography, automatic layer ordering, and OGC GeoPackage + SLD + ISO 19157-1 lineage export, with spatial pre-flight checks on every tool call.
     - Open data in one call: administrative boundaries, elevation, land cover, population, earthquakes, weather and Indonesian BIG maps, clipped to your area and labelled with their license.
     - Connected Folders and QGIS Browser Connections: agents only reach folders you connect (Read-Only or Read and Write) and saved Browser connections you mark Active (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OAPIF, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, SensorThings), with credentials kept in QgsAuthManager.
@@ -31,6 +31,10 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.5.2
+    - plugins.qgis.org compliance: run_pyqgis no longer executes code inside the plugin (no exec); it opens the code in a new tab of the QGIS Python Console editor and copies it to the clipboard, and the user reviews it and clicks Run Script
+    - Cleaner code for the repository scanners: SHA-256 instead of SHA-1 for open data cache names, no ambiguous variable names, and the Claude Code connect command documented as a list-argument subprocess without a shell
+    - Changelog readable by the QGIS plugin metadata parser (no bare percent sign)
     2.5.1
     - GeoQC repair: the 5 m / 5 percent safety limits now apply in every mode, also after overlap removal, gap filling and road snapping; changes over the limit are rolled back and pinned in QC_Review, with the reasons returned to the agent
     - GeoQC audit: large enclosed gaps are flagged as possibly unloaded neighbouring regions instead of being suggested for automatic filling; agents are told to judge by the PASS/FAIL verdict, not the score alone

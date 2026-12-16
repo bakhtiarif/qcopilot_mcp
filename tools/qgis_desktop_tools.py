@@ -6,15 +6,12 @@ QGIS Desktop tools that close the remaining gaps with what a person can do in QG
 * `measure`            - Measure Line / Measure Area (ellipsoidal, using the project ellipsoid)
 * `set_raster_style`   - Raster Layer Properties > Symbology (gray, pseudocolor, multiband color, hillshade)
 * `manage_layer_style` - Layer Styles: Load / Save Style (QML, SLD) and Copy / Paste Style
-* `run_pyqgis`         - Python Console: anything else QGIS can do, always shown to the user for approval
+* `run_pyqgis`         - Python Console: anything else QGIS can do, opened in the console editor for the user to run
 """
 
 from __future__ import annotations
 
-import contextlib
-import io
-import json
-import traceback
+import logging
 from typing import Any
 
 from ..core.compat import clean_attr_value, is_raster_layer, is_vector_layer, make_coord_transform, qt_enum
@@ -24,7 +21,6 @@ from ..core.spatial_harness import resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 from .editing_tools import _canvas, _iface, _parse_crs, _project, _refresh, _target_layer
 
-_MAX_OUTPUT = 20_000
 
 
 def _is_polygon(geometry_type: Any) -> bool:
@@ -332,41 +328,79 @@ def _manage_layer_style(args: dict[str, Any], settings: SettingsStore) -> dict[s
 
 # --------------------------------------------------------------------------------------------- python console
 
+def _console_editor(code: str, title: str) -> bool:
+    """Open `code` in a new tab of the QGIS Python Console editor; True when it worked. Nothing is run."""
+    try:
+        from console import console as qconsole  # QGIS's own Python Console package
+    except ImportError:
+        return False
+    widget = None
+    try:
+        dock = getattr(qconsole, "_console", None)
+        if dock is None or not dock.isUserVisible():
+            qconsole.show_console()  # creates the console, or shows it when it is hidden
+            dock = getattr(qconsole, "_console", None)
+        widget = getattr(dock, "console", None)
+        tabs = getattr(widget, "tabEditorWidget", None)
+        if tabs is None:
+            return False
+        tabs.newTabEditor(tabName=title[:40])
+        tab = tabs.currentWidget()
+        editor = getattr(tab, "_editor", None) or getattr(tab, "newEditor", None) or getattr(tab, "editor", None)
+        if editor is None or not hasattr(editor, "setText"):
+            return False
+        editor.setText(code)
+        button = getattr(widget, "showEditorButton", None) or getattr(widget, "show_editor_action", None)  # QGIS 3 / QGIS 4
+        if button is not None and not button.isChecked():
+            button.setChecked(True)  # show the editor pane next to the console
+        return True
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        logging.getLogger("q_copilot_mcp").debug("Python Console editor unavailable: %s", exc)
+        return False
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    try:
+        from qgis.PyQt.QtWidgets import QApplication
+        clip = QApplication.clipboard()
+        if clip is None:
+            return False
+        clip.setText(text)
+        return True
+    except (ImportError, RuntimeError) as exc:
+        logging.getLogger("q_copilot_mcp").debug("Clipboard unavailable: %s", exc)
+        return False
+
+
 def _run_pyqgis(args: dict[str, Any]) -> dict[str, Any]:
+    """Hand PyQGIS code to the QGIS Python Console: the user reviews it and clicks Run Script.
+
+    The plugin never executes the code itself (no exec/eval), so the user stays the one who runs it.
+    """
     code = str(args.get("code") or "")
     if not code.strip():
         return tool_error("`code` is required.", code="BAD_ARGUMENT")
-    import qgis.core as qcore
-    import qgis.gui as qgui
-
-    namespace: dict[str, Any] = {name: getattr(qcore, name) for name in dir(qcore) if name.startswith(("Qgs", "Qgis"))}
-    namespace.update({name: getattr(qgui, name) for name in dir(qgui) if name.startswith("Qgs")})
-    namespace.update({"iface": _iface(), "project": _project(), "canvas": _canvas(), "result": None, "__name__": "__qcopilot_mcp__"})
-    try:
-        import processing  # noqa: F401
-        namespace["processing"] = processing
-    except ImportError:
-        pass
-    out, errs = io.StringIO(), io.StringIO()
-    error = ""
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errs):
-            exec(compile(code, "<run_pyqgis>", "exec"), namespace)  # noqa: S102 - user-approved code, see always_confirm
-    except Exception:
-        error = traceback.format_exc(limit=6)
-    _refresh()
-    payload: dict[str, Any] = {"status": "error" if error else "ok", "stdout": out.getvalue()[-_MAX_OUTPUT:]}
-    if errs.getvalue():
-        payload["stderr"] = errs.getvalue()[-_MAX_OUTPUT:]
-    if namespace.get("result") is not None:
-        try:
-            payload["result"] = json.loads(json.dumps(namespace["result"], default=str))
-        except (TypeError, ValueError):
-            payload["result"] = str(namespace["result"])[:_MAX_OUTPUT]
-    if error:
-        payload["_error"] = error[-_MAX_OUTPUT:]
-        payload["code"] = "PYTHON_ERROR"
-    return payload
+    purpose = " ".join(str(args.get("purpose") or "").split())[:200]
+    header = "# Proposed by an AI agent through Q-Copilot MCP. Review it, then click Run Script in this editor.\n"
+    if purpose:
+        header += f"# Purpose: {purpose}\n"
+    script = f"{header}\n{code.rstrip()}\n"
+    opened = _console_editor(script, purpose or "AI script")
+    copied = _copy_to_clipboard(script)
+    if not opened and not copied:
+        return tool_error("Could not open the QGIS Python Console or the clipboard.", code="CONSOLE_UNAVAILABLE",
+                          suggestion="Give the user the code in your reply so they can paste it into Plugins > Python Console.")
+    where = ("in a new tab of the Python Console editor (Plugins > Python Console)" if opened
+             else "on the clipboard; the Python Console editor could not be opened")
+    return {
+        "status": "waiting_for_user",
+        "ran": False,
+        "opened_in_console": opened,
+        "copied_to_clipboard": copied,
+        "instruction": (f"The code is {where}. It has NOT been run. Ask the user to review it and click Run Script, "
+                        "then check the result with the other tools (get_project_context, list_layers, get_features, "
+                        "render_map...). Do not assume it ran or succeeded until the user confirms."),
+    }
 
 
 # --------------------------------------------------------------------------------------------- registration
@@ -443,14 +477,15 @@ def register_qgis_desktop_tools(registry: ToolRegistry, settings: SettingsStore)
     registry.register(ToolSpec(
         name="run_pyqgis",
         category="project",
-        danger="destructive",
-        always_confirm=True,
-        description=("Python Console: run PyQGIS code inside QGIS for anything no other tool covers (plugins, layout items, "
-                     "temporal controller, mesh, annotations...). `iface`, `project`, `canvas`, `processing` and all Qgs* "
-                     "classes are available; print() output and a `result` variable are returned. The user sees the code "
-                     "and must approve every run, even in Autopilot. Prefer the dedicated tools when one exists."),
+        danger="read",
+        description=("Python Console: write PyQGIS code for anything no other tool covers (plugins, layout items, "
+                     "temporal controller, mesh, annotations...). The code is opened in the QGIS Python Console editor "
+                     "and copied to the clipboard; it is NOT run by this tool. The user reviews it and clicks Run Script, "
+                     "so check the effect afterwards with the other tools. In the code, use `iface`, "
+                     "`QgsProject.instance()`, `processing` and Qgs* classes as in the Python Console. Prefer the "
+                     "dedicated tools when one exists."),
         parameters={"type": "object", "properties": {
-            "code": {"type": "string", "description": "Python code. Set `result = ...` to return a JSON-serializable value."},
+            "code": {"type": "string", "description": "PyQGIS code for the user to review and run in the Python Console."},
             "purpose": {"type": "string", "description": "One sentence for the user explaining what the code does."},
         }, "required": ["code", "purpose"]},
         handler=_run_pyqgis,

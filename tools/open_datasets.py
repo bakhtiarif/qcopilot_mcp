@@ -216,7 +216,7 @@ def _area_guard(bbox: list[float], max_deg2: float, hard_deg2: float, args: dict
 
 
 def _tag(*parts: Any) -> str:
-    return hashlib.sha1(json.dumps(parts, default=str).encode()).hexdigest()[:8]
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:8]
 
 
 def _cache_dir() -> str:
@@ -565,7 +565,7 @@ def _big_rbi(args: dict[str, Any], net: dict[str, Any] | None) -> dict[str, Any]
     info = _http_json(f"{BIG_ROOT}/{urllib.parse.quote(path)}/MapServer?f=json", net)
     if info.get("error"):
         return tool_error(f"BIG service '{path}' is not available: {info['error'].get('message')}", code="NOT_AVAILABLE")
-    layers = [{"index": l.get("id"), "name": l.get("name")} for l in info.get("layers", [])][:200]
+    layers = [{"index": item.get("id"), "name": item.get("name")} for item in info.get("layers", [])][:200]
     return _result([{"service": f"{BIG_ROOT}/{path}/MapServer", "kind": "service", "name": f"BIG {path.split('/')[-1]}",
                      "as_vector": bool(args.get("as_vector")), "layer_index": args.get("layer_index")}], "big_rbi",
                    service_layers=layers)

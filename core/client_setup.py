@@ -220,7 +220,7 @@ def claude_status(port: int) -> str:
 def _run(cmd: "list[str]") -> "tuple[int, str]":
     flags = 0x08000000 if sys.platform.startswith("win") else 0  # CREATE_NO_WINDOW
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=flags)  # noqa: S603
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=flags)  # noqa: S603  # nosec B603 - list args, no shell; cmd[0] is the Claude CLI found by shutil.which
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
