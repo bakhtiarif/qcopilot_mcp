@@ -56,7 +56,7 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
             "description": p.description(),
             "type": p.type(),
             "default": p.defaultValue(),
-            "optional": bool(p.flags() & p.Flag.FlagOptional) if hasattr(p, "Flag") else False,
+            "optional": bool(p.flags() & _flag_optional(p)),
         }
         if hasattr(p, "options"):
             try:
@@ -76,6 +76,25 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
         "parameters": params_out,
         "outputs": outputs_out,
     }
+
+
+_NON_LAYER_SUFFIXES = (".html", ".htm", ".txt", ".csv", ".pdf", ".svg", ".png", ".jpg", ".json", ".log", ".xml", ".qml")
+
+
+def _flag_optional(param: Any) -> Any:
+    """`FlagOptional` across QGIS 3 (QgsProcessingParameterDefinition.FlagOptional) and QGIS 4 (Qgis.ProcessingParameterFlag.Optional)."""
+    flag_enum = getattr(param, "Flag", None)
+    if flag_enum is not None and hasattr(flag_enum, "FlagOptional"):
+        return flag_enum.FlagOptional
+    from qgis.core import Qgis
+    return Qgis.ProcessingParameterFlag.Optional
+
+
+def _looks_like_layer_file(value: str) -> bool:
+    """True for output paths that can be opened as a map layer (skips reports, folders and plain files)."""
+    import os
+    low = value.lower()
+    return os.path.isfile(value) and not low.endswith(_NON_LAYER_SUFFIXES)
 
 
 def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
@@ -98,8 +117,19 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
         else:
             resolved_params[k] = v
 
-    if "OUTPUT" not in resolved_params:
-        resolved_params["OUTPUT"] = "TEMPORARY_OUTPUT"
+    from qgis.core import QgsApplication
+
+    alg = QgsApplication.processingRegistry().algorithmById(aid)
+    if alg is None:
+        return tool_error(f"Algorithm '{aid}' not found. Call `list_algorithms` to search valid IDs.", code="PROCESSING_FAILED")
+    given = {k.lower() for k in resolved_params}
+    for dest in alg.destinationParameterDefinitions():
+        # Every required output gets a temporary destination, whatever its name (`OUTPUT`, GRASS `output`, `OUTPUT_HTML_FILE`, ...)
+        optional = bool(dest.flags() & _flag_optional(dest))
+        primary = dest.name().lower() == "output"  # the main result is produced even when the algorithm marks it optional
+        if dest.name().lower() not in given and (primary or not optional):
+            resolved_params[dest.name()] = "TEMPORARY_OUTPUT"
+    dest_names = {d.name() for d in alg.destinationParameterDefinitions()}
 
     try:
         res = run_processing_safe(aid, resolved_params, project=proj)
@@ -126,10 +156,11 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
                 "features": fast_feature_count(out_v),
             })
             clean_outputs[out_k] = out_v.name()
-        elif isinstance(out_v, str) and add_to_project and out_k == "OUTPUT":
-            lyr_loaded = QgsVectorLayer(out_v, output_name or f"{aid.split(':')[-1]}_out", "ogr")
+        elif isinstance(out_v, str) and add_to_project and out_k in dest_names and _looks_like_layer_file(out_v):
+            base = output_name if (output_name and out_k.upper() == "OUTPUT") else f"{aid.split(':')[-1]}_{out_k.lower()}"
+            lyr_loaded = QgsVectorLayer(out_v, base, "ogr")
             if not lyr_loaded.isValid():
-                lyr_loaded = QgsRasterLayer(out_v, output_name or f"{aid.split(':')[-1]}_out", "gdal")
+                lyr_loaded = QgsRasterLayer(out_v, base, "gdal")
             if lyr_loaded.isValid():
                 add_layer_cartographic(proj, lyr_loaded)
                 added_layers.append({
