@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.5.0
+version=2.5.1
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,11 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.5.1
+    - GeoQC repair: the 5 m / 5% safety limits now apply in every mode, also after overlap removal, gap filling and road snapping; changes over the limit are rolled back and pinned in QC_Review, with the reasons returned to the agent
+    - GeoQC audit: large enclosed gaps are flagged as possibly unloaded neighbouring regions instead of being suggested for automatic filling; agents are told to judge by the PASS/FAIL verdict, not the score alone
+    - Panel: tighter and simpler (switch in the header, one-line server status, compact Agent and Permission rows); opens at a quarter of the Layers column height
+    - Repository, homepage and tracker links point to github.com/bakhtiarif/qcopilot_mcp
     2.5.0
     - Open data: open_data_catalog and load_open_dataset add clipped, ready-to-use open datasets with license and attribution in the layer metadata
     - Sources: geoBoundaries, Copernicus DEM GLO-30, ESA WorldCover, GHSL population, USGS and BMKG earthquakes, Open-Meteo weather, BIG / Ina-Geoportal (RBI basemap and administrative boundaries)

@@ -1137,7 +1137,12 @@ def audit_wkt_records(
                                     message=f"Terdapat celah kosong tertutup seluas {float(hole_g.area()):.3f} m² di antara batas poligon.",
                                     severity="error",
                                     category="topology",
-                                    recommendation="Tutup celah batas dengan Snapping atau geoqc_repair_safely (mode='coverage').",
+                                    recommendation=(
+                                        "Celah besar bisa berupa wilayah yang tidak ikut dimuat (di luar area yang dipilih atau terfilter); "
+                                        "periksa dulu sebelum menutupnya. Jangan isi otomatis; perbaiki batas tetangganya secara manual."
+                                        if float(hole_g.area()) > 10000.0 else
+                                        "Tutup celah batas dengan Snapping atau geoqc_repair_safely (mode='coverage')."
+                                    ),
                                     repair_risk="review",
                                     pin_wkt=_pt_wkt(_qgs_rep_xy(hole_g)),
                                     layer_name=layer_name,
@@ -1423,6 +1428,22 @@ def audit_wkt_records(
     }
 
 
+def _repair_guard_reason(orig: Any, cand: Any, max_shape_shift: float, max_relative_area_change: float) -> str:
+    """Why a repaired geometry must be rolled back for human review, or "" when it is within the safety limits."""
+    if cand.isEmpty() or not cand.isGeosValid():
+        return "Candidate repair produced invalid/empty geometry."
+    if "Polygon" in _qgs_geom_type_name(orig) and "Polygon" not in _qgs_geom_type_name(cand):
+        return "Candidate repair altered polygon into non-polygon."
+    shift = float(orig.hausdorffDistance(cand)) if not orig.isEmpty() else 0.0
+    if max_shape_shift > 0 and shift > max_shape_shift:
+        return f"Hausdorff shift {shift:.3f} m exceeds max_shape_shift ({max_shape_shift} m)."
+    a0 = float(orig.area())
+    rel_area = (abs(float(cand.area()) - a0) / a0) if a0 > 1e-9 else 0.0
+    if max_relative_area_change > 0 and rel_area > max_relative_area_change:
+        return f"Relative area delta {rel_area * 100:.2f}% exceeds limit ({max_relative_area_change * 100:.1f}%)."
+    return ""
+
+
 def repair_wkt_records_safely(
     records: list[dict[str, Any]],
     *,
@@ -1608,18 +1629,7 @@ def repair_wkt_records_safely(
                     cur = QgsGeometry.fromPolygonXY(kept[0]) if len(kept) == 1 else QgsGeometry.fromMultiPolygonXY(kept)
                     changed = True
 
-            shift = float(orig_copy.hausdorffDistance(cur)) if (not orig_copy.isEmpty() and not cur.isEmpty()) else 0.0
-            rel_area = (abs(float(cur.area()) - float(orig_copy.area())) / float(orig_copy.area())) if float(orig_copy.area()) > 1e-9 else 0.0
-            bad_reason = ""
-            if cur.isEmpty() or not cur.isGeosValid():
-                bad_reason = "Candidate repair produced invalid/empty geometry."
-            elif orig_is_poly and "Polygon" not in _qgs_geom_type_name(cur):
-                bad_reason = "Candidate repair altered polygon into non-polygon."
-            elif max_shape_shift > 0 and shift > max_shape_shift:
-                bad_reason = f"Hausdorff shift {shift:.3f} m exceeds max_shape_shift ({max_shape_shift} m)."
-            elif max_relative_area_change > 0 and rel_area > max_relative_area_change:
-                bad_reason = f"Relative area delta {rel_area * 100:.2f}% exceeds limit ({max_relative_area_change * 100:.1f}%)."
-
+            bad_reason = _repair_guard_reason(orig_copy, cur, max_shape_shift, max_relative_area_change)
             if bad_reason:
                 review_flags.append({
                     "feature_id": fid,
@@ -1632,6 +1642,10 @@ def repair_wkt_records_safely(
 
         candidates.append(cur)
         statuses.append("repaired" if changed else "unchanged")
+
+    # Per-feature results (already within the safety limits): the rollback target if a later step goes too far.
+    stage_one = [QgsGeometry(c) if c is not None else None for c in candidates]
+    stage_one_status = list(statuses)
 
     if rmode == "coverage" and not is_run_cancelled():
         cov_idx = QgsSpatialIndex()
@@ -1742,6 +1756,20 @@ def repair_wkt_records_safely(
         if cand_g is None or orig_g is None:
             out_records.append({**rec, "repair_status": st})
             continue
+        if st == "repaired" and rmode in ("coverage", "roads"):
+            # The same safety limits as the per-feature step, applied to the final result, because
+            # overlap removal, gap filling and road snapping change features after that step.
+            bad_reason = _repair_guard_reason(orig_g, cand_g, max_shape_shift, max_relative_area_change)
+            if bad_reason:
+                step = "overlap/gap" if rmode == "coverage" else "road snapping"
+                review_flags.append({
+                    "feature_id": rec.get("id", idx + 1),
+                    "reason": f"{step} change rolled back for human review: {bad_reason}",
+                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_g)),
+                })
+                # keep the per-feature cleanup (duplicate vertices, make-valid) that already passed the limits
+                cand_g = QgsGeometry(stage_one[idx]) if stage_one[idx] is not None else QgsGeometry(orig_g)
+                st = "flagged" if stage_one_status[idx] != "repaired" else "repaired"
         va = _qgs_vertex_count(cand_g)
         v_after_tot += va
         a_after_tot += float(cand_g.area())
@@ -2197,6 +2225,10 @@ def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -
         "flagged_for_human_review": rep["flagged_for_human_review"],
         "metrics": rep["metrics"],
     }
+    if rep["review_items"]:
+        out_payload["review_items"] = [
+            {"feature_id": rv.get("feature_id"), "reason": rv.get("reason", "")} for rv in rep["review_items"][:20]
+        ]
     if saved_gpkg:
         out_payload["output_path"] = saved_gpkg
     if review_pin_info:
@@ -2361,7 +2393,9 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
             "Run a comprehensive GeoQC Spatial Quality & Topology Audit on an active QGIS vector layer "
             "(or cross-layer pair) with size-normalized quality scoring (0-100), PASS/FAIL gate, CRS/axis/datum "
             "checks, built-in Indonesian presets (`batas-administrasi`, `bidang-tanah`, `kawasan-hutan`, `jalan`, "
-            "`konsesi-kawasan-hutan`), optional pinpointing `QC_Issues_<layer>` layer, and optional HTML report."
+            "`konsesi-kawasan-hutan`), optional pinpointing `QC_Issues_<layer>` layer, and optional HTML report. "
+            "Decide by `verdict`, not by `quality_score` alone. Preset thresholds are GeoQC defaults, not an official "
+            "BIG/SNI compliance check."
         ),
         parameters={
             "type": "object",
@@ -2399,7 +2433,8 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
         description=(
             "Non-destructive GeoQC geometry, polygon-coverage, or road-network repair: NEVER mutates the source layer, "
             "creates `<layer>_geoqc_clean` (and optional `.gpkg`), enforces Hausdorff `max_shape_shift` & area-delta safety "
-            "rollback, flags ambiguous geometries in `QC_Review_<layer>` for human review, and returns before/after metrics."
+            "rollback in every mode (also after overlap removal, gap filling and road snapping), flags ambiguous or rolled-back "
+            "geometries in `QC_Review_<layer>` for human review, and returns before/after metrics."
         ),
         parameters={
             "type": "object",

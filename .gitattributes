@@ -1,0 +1,4 @@
+# kept out of the plugin ZIP (git archive)
+tests export-ignore
+.gitattributes export-ignore
+.gitignore export-ignore

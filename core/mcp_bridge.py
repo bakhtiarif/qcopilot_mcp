@@ -52,7 +52,8 @@ MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop ses
 5. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with the user before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
 6. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one with the Folders / Data Connections buttons in the Q-Copilot MCP panel.
 7. After styling or layout changes, verify with `audit_cartography_and_quality` or `render_map` (returns a PNG image).
-8. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`."""
+8. GeoQC: decide by the audit `verdict` (PASS/FAIL), never by `quality_score` alone (one serious error in a large layer barely lowers the score). An enclosed gap may be a real polygon that was simply not loaded (outside the selected area or filtered out); check before calling it an error. Prefer `geoqc_repair_safely` mode 'safe' or 'intrinsic'; use 'coverage' only when the user wants overlaps/gaps fixed, keep the default thresholds unless the user asks, and report `flagged_for_human_review` items to the user.
+9. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`."""
 
 
 def _queued_connection() -> Any:
