@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.5.3
+version=2.5.4
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,8 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.5.4
+    - Qt6 compatibility check: the raster pseudocolor fallback uses the fully scoped enum QgsColorRampShader.Type.Interpolated
     2.5.3
     - Codex CLI removed from the panel: no more Connect button, status or manual setup for Codex; Antigravity and Claude Code remain, and other MCP clients can still use the server address shown in Server Settings
     2.5.2

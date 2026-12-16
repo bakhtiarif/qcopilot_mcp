@@ -218,7 +218,7 @@ def _set_raster_style(args: dict[str, Any]) -> dict[str, Any]:
         shader_fn = QgsColorRampShader(lo, hi)
         shader_fn.setSourceColorRamp(ramp.clone())
         interp = getattr(getattr(Qgis, "ShaderInterpolationMethod", None), "Linear", None)
-        shader_fn.setColorRampType(interp if interp is not None else QgsColorRampShader.Interpolated)
+        shader_fn.setColorRampType(interp if interp is not None else QgsColorRampShader.Type.Interpolated)
         cls_enum = getattr(Qgis, "ShaderClassificationMethod", None)
         cls_val = getattr(cls_enum, modes[method][0].split(".")[1], None) if cls_enum is not None else getattr(QgsColorRampShader, modes[method][1])
         shader_fn.setClassificationMode(cls_val)
