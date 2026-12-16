@@ -172,8 +172,8 @@ class McpDockPanel(_BaseDock):
         root = QWidget(self)
         root.setObjectName("QCopilotRoot")
         lay = QVBoxLayout(root)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
         align_v = qt_enum(Qt, "AlignmentFlag.AlignVCenter", "AlignVCenter")
 
         # header: logo, name, version and the server switch on one line
@@ -220,7 +220,7 @@ class McpDockPanel(_BaseDock):
         # agent and permission rows
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(3)
         grid.addWidget(QLabel("Agent", root), 0, 0)
         self._cb_agent = QComboBox(root)
         self._cb_agent.setToolTip("Choose an AI agent to see its status and connect it to QGIS")
@@ -247,7 +247,7 @@ class McpDockPanel(_BaseDock):
         # activity log
         self._activity = QListWidget(root)
         self._activity.setObjectName("McpActivity")
-        self._activity.setMinimumHeight(60)
+        self._activity.setMinimumHeight(1)  # may collapse when the panel is kept short
         self._activity.setToolTip("Activity: agents connecting and every tool that runs")
         lay.addWidget(self._activity, 1)
 

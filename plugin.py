@@ -40,6 +40,7 @@ from .ui.mcp_panel import McpDockPanel
 from .ui.theme import make_vector_icon
 
 _LOG = logging.getLogger("q_copilot_mcp")
+DOCK_HEIGHT_SHARE = 0.25  # default panel height: a quarter of the column it shares with Layers
 
 
 class QCopilotMcpPlugin:
@@ -148,9 +149,10 @@ class QCopilotMcpPlugin:
         self.dock.visibilityChanged.connect(self._on_dock_visibility)
         if self.iface is None or mw is None:
             return
-        self._place_dock_under_layers()
+        first_use = self.settings.get("dock_placed", "false") != "true"
+        self._place_dock_under_layers(resize=first_use)
         self.dock.hide()
-        if self.settings.get("dock_placed", "false") != "true":
+        if first_use:
             # At QGIS start-up the saved window layout is restored *after* plugins load and can move a
             # brand-new dock; place it again once QGIS has finished initialising (first use only).
             sig = getattr(self.iface, "initializationCompleted", None)
@@ -160,8 +162,12 @@ class QCopilotMcpPlugin:
                 except (TypeError, RuntimeError):
                     _LOG.debug("initializationCompleted not connectable")
 
-    def _place_dock_under_layers(self) -> bool:
-        """Docks the panel on the Layers panel's side, directly underneath it. Returns True on success."""
+    def _place_dock_under_layers(self, resize: bool = False) -> bool:
+        """Docks the panel on the Layers panel's side, directly underneath it. Returns True on success.
+
+        With `resize`, the panel then gets DOCK_HEIGHT_SHARE of that column's height (Layers keeps the rest).
+        Only used when the panel is placed for the first time or moved from the menu, so a height the user
+        dragged is kept across QGIS restarts."""
         mw = self._main_window()
         if self.dock is None or mw is None:
             return False
@@ -180,10 +186,30 @@ class QCopilotMcpPlugin:
             else:
                 mw.addDockWidget(area, self.dock)
                 mw.splitDockWidget(layers, self.dock, vertical)
+            if resize:
+                from qgis.PyQt.QtCore import QTimer
+
+                QTimer.singleShot(0, self._size_dock_share)
             return True
         left = qt_enum(Qt, "DockWidgetArea.LeftDockWidgetArea", "LeftDockWidgetArea")
         mw.addDockWidget(left, self.dock)
         return False
+
+    def _size_dock_share(self) -> None:
+        """Gives the panel DOCK_HEIGHT_SHARE of the column it shares with Layers (runs once the layout exists)."""
+        mw = self._main_window()
+        if self.dock is None or mw is None or not self.dock.isVisible() or self.dock.isFloating():
+            return
+        from qgis.PyQt.QtWidgets import QDockWidget
+
+        layers = mw.findChild(QDockWidget, "Layers")
+        if layers is None or layers.isFloating() or mw.dockWidgetArea(layers) != mw.dockWidgetArea(self.dock):
+            return
+        column = layers.height() + self.dock.height()
+        if column <= 0:
+            return
+        panel = int(column * DOCK_HEIGHT_SHARE)
+        mw.resizeDocks([layers, self.dock], [column - panel, panel], qt_enum(Qt, "Orientation.Vertical", "Vertical"))
 
     def _on_qgis_ready(self) -> None:
         try:
@@ -193,12 +219,12 @@ class QCopilotMcpPlugin:
         if self.dock is None:
             return
         visible = self.dock.isVisible()
-        if self._place_dock_under_layers():
+        if self._place_dock_under_layers(resize=True):
             self.settings.set("dock_placed", "true")
         self._set_dock_visible(visible)
 
     def _move_dock_under_layers(self) -> None:
-        if self._place_dock_under_layers():
+        if self._place_dock_under_layers(resize=True):
             self.settings.set("dock_placed", "true")
         self._set_dock_visible(True)
 
