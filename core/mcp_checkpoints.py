@@ -3,7 +3,7 @@
 Project checkpoints for MCP tool calls (`core/mcp_checkpoints.py`).
 
 Wraps `CheckpointManager` so that a snapshot is captured before an external agent changes the
-project, and the user can roll back from Plugins > Q-Copilot MCP > Undo last agent change.
+project, and the user can roll back with the Undo button in the Q-Copilot MCP panel.
 """
 
 from __future__ import annotations

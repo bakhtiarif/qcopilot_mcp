@@ -4,13 +4,13 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.1.0
+version=2.2.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
     Q-Copilot MCP is the MCP companion of the Q-Copilot chat plugin. It has no chat panel and no built-in LLM. Instead, it runs a local Model Context Protocol (MCP) server inside QGIS, so external agents such as Claude Code, OpenAI Codex CLI, and Google Antigravity can operate your live QGIS session. It runs on QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, with zero external pip dependencies.
 
-    - One-click setup: the server starts automatically, and a Connect button registers it in Antigravity, Claude Code, or Codex CLI. No token, JSON editing, or Python install is needed.
+    - One panel under the Layers panel: an ON/OFF switch for the server, which AI agents are connected right now, and Connect buttons for Antigravity, Claude Code, and Codex CLI. No token, JSON editing, or Python install is needed.
     - Local only: listens on 127.0.0.1 and rejects non-loopback Host/Origin headers, so web pages cannot drive QGIS. A pure-stdlib stdio bridge is included for stdio-only clients.
     - User in control: Ask / Careful / Autopilot permission modes, an in-QGIS approval dialog for every change, automatic project checkpoints, and a one-click "Undo last agent change".
     - Gold-Standard Spatial Harness: local UTM and Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP aggregation, DE-9IM predicates, ColorBrewer 2.0 cartography, automatic layer ordering, and OGC GeoPackage + SLD + ISO 19157-1 lineage export, with spatial pre-flight checks on every tool call.
@@ -29,6 +29,11 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.2.0
+    - New Q-Copilot MCP dock, docked under the Layers panel by default and opened with the toolbar icon (the icon stays highlighted while the panel is open)
+    - Large ON/OFF switch to start and stop the MCP server, with a live URL and call counter
+    - AI agents list showing Antigravity, Claude Code, Codex CLI and any other MCP client as Active now / Connected / Set up / Not set up, with Connect buttons
+    - Permission mode selector, live activity log (agent connected, tool started/finished), and shortcuts to folders, data connections, undo, settings and about
     2.1.0
     - One-click "Connect" for Antigravity, Claude Code, and Codex CLI. It merges into the client's config, keeps other servers, writes a .bak backup, and never overwrites an unreadable file
     - Removed the bearer token: clients only need the URL. Loopback binding and Host/Origin checks remain

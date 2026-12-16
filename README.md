@@ -14,10 +14,22 @@ It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel a
 ## Quick start (no technical setup)
 1. **Install the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**, select `q_copilot_mcp.zip`, and click **Install Plugin**. The MCP server starts automatically.
 2. **Install your AI agent**, for example Google Antigravity, Claude Code, or Codex CLI.
-3. **Connect.** In QGIS, click **Connect AI agents…** in the yellow bar, or open **Plugins -> Q-Copilot MCP -> Connect AI Agents...**. Then click **Connect** next to your agent. No token, JSON editing, or Python install is needed.
+3. **Connect.** Click the **Q-Copilot MCP** toolbar icon. The panel opens under the **Layers** panel. Make sure the switch is **ON**, then click **Connect** next to your agent. No token, JSON editing, or Python install is needed.
 4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code or Codex, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
 
-If you install the agent after the plugin, open **Connect AI Agents...** again and click **Connect**. If you change the port, click **Reconnect**.
+### The Q-Copilot MCP panel
+- **MCP server switch.** ON means agents can reach QGIS, and the panel shows the URL and the number of tool calls. OFF stops the server immediately. The choice is remembered for the next QGIS start.
+- **AI agents.** Each agent shows one status:
+  - green *Active now* or *Connected*: the agent is talking to QGIS;
+  - amber *Set up, waiting for the agent*: configured, so reload the agent;
+  - grey *Not set up yet* or *Not installed*.
+
+  Other MCP clients, such as MCP Inspector, appear by name.
+- **Agents may.** *Read only* (Ask), *Change with my approval* (Careful, the default, with an approval dialog in QGIS for each change), or *Change without asking* (Autopilot).
+- **Activity.** A live log of agents connecting and every tool that runs.
+- **Buttons.** Connected Folders, Data Connections, Undo last agent change, Settings (port and manual setup for other agents), and About.
+
+If you install the agent after the plugin, open the panel and click **Connect**. If you change the port in Settings, click **Reconnect**.
 
 ### What "Connect" writes
 | Agent | Config file | Entry |
@@ -26,15 +38,15 @@ If you install the agent after the plugin, open **Connect AI Agents...** again a
 | Claude Code | user scope, via `claude mcp add --transport http --scope user qgis http://127.0.0.1:8765/mcp` | |
 | Codex CLI | `~/.codex/config.toml` | `[mcp_servers.qgis]` with `url = "http://127.0.0.1:8765/mcp"` |
 
-Other servers and settings in those files are kept, a `.bak` copy is written first, and a file that cannot be parsed is never overwritten. **Show manual setup** in the dialog shows the same snippets for copying by hand. For clients that only support stdio, use `mcp_stdio_bridge.py` (any Python 3.8+, standard library only).
+Other servers and settings in those files are kept, a `.bak` copy is written first, and a file that cannot be parsed is never overwritten. **Settings -> Show manual setup** shows the same snippets for copying by hand. For clients that only support stdio, use `mcp_stdio_bridge.py` (any Python 3.8+, standard library only).
 
 ### Building the ZIP / development
 - Build: `git archive --format=zip --prefix=q_copilot_mcp/ -o ../q_copilot_mcp.zip HEAD`. Keep the ZIP **outside** the source folder.
 - Never link the source folder into a QGIS profile's `python/plugins` folder (junction or symlink). Installing a ZIP or uninstalling there deletes the linked folder's contents.
 
 ## How it works and what it protects
-- **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header are rejected, so web pages in your browser cannot drive QGIS. Programs running on your own computer can connect, so stop the server (toolbar button) when you don't need it.
-- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. *Autopilot* runs changes without asking. A project checkpoint is captured automatically before changes, and **Plugins -> Q-Copilot MCP -> Undo last agent change** rolls it back.
+- **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header are rejected, so web pages in your browser cannot drive QGIS. Programs running on your own computer can connect, so switch the server OFF in the panel when you don't need it.
+- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. *Autopilot* runs changes without asking. A project checkpoint is captured automatically before changes, and the panel's **Undo** button rolls it back.
 - **Same guard rails as Q-Copilot.** The spatial pre-flight harness (CRS, geodesic, and MAUP checks) runs on every call, secrets are scrubbed from results, and `render_map` returns a real PNG image to the agent.
 - **QGIS-safe threading.** Requests arrive on background threads, but every QGIS operation runs on the main Qt thread, one call at a time.
 - **Proxies.** If an agent sits behind a corporate proxy, add `127.0.0.1,localhost` to `NO_PROXY`.

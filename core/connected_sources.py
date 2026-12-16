@@ -316,7 +316,7 @@ class ConnectedSourceStore:
         if not active:
             return (
                 None,
-                "No QGIS Browser connections are currently Active for AI access. Ask the user to open Plugins > Q-Copilot MCP > QGIS Browser Data Connections... and enable the desired QGIS Browser connection.",
+                "No QGIS Browser connections are currently Active for AI access. Ask the user to open the Q-Copilot MCP panel in QGIS (toolbar icon), click the Data Connections button, and enable the desired QGIS Browser connection.",
             )
         needle = str(connection_or_key or "").strip()
         prov_low = str(provider or "").strip().lower()

@@ -25,8 +25,8 @@ import urllib.error
 import urllib.request
 
 NOT_RUNNING_HINT = (
-    "Q-Copilot MCP is not reachable at {url}. Open QGIS, then in Plugins > Q-Copilot MCP > "
-    "Connect AI Agents... enable the server (and check that the port matches this configuration)."
+    "Q-Copilot MCP is not reachable at {url}. Open QGIS, click the Q-Copilot MCP toolbar icon and "
+    "switch the server ON (and check that the port matches this configuration)."
 )
 
 

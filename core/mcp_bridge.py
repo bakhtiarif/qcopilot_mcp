@@ -49,8 +49,8 @@ MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop ses
 1. Start with `get_project_context`, then `get_layer_info` for the layers involved (geometry, CRS, extent, feature count, fields). Ground every statement in tool results.
 2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server's spatial pre-flight harness may reject or auto-heal unsafe calls; read its `_error`, `suggestion` and `_auto_healed` fields and adapt.
 3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools). Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
-4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. A project checkpoint is captured automatically before changes; the user can roll back with Plugins > Q-Copilot MCP > Undo last agent change.
-5. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one via Plugins > Q-Copilot MCP > Connected Folders / Data Connections.
+4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. A project checkpoint is captured automatically before changes; the user can roll back with the Undo button in the Q-Copilot MCP panel.
+5. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one with the Folders / Data Connections buttons in the Q-Copilot MCP panel.
 6. After styling or layout changes, verify with `audit_cartography_and_quality` or `render_map` (returns a PNG image).
 7. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`."""
 
@@ -208,7 +208,7 @@ class McpBridge(QObject):
             return tool_error(
                 f"Tool `{name}` changes data, but Q-Copilot MCP is in Ask (read-only) mode.",
                 code="READ_ONLY_MODE",
-                suggestion="Ask the user to switch the permission mode in Plugins > Q-Copilot MCP > Connect AI Agents to Careful or Autopilot.",
+                suggestion="Ask the user to switch 'Agents may' in the Q-Copilot MCP panel to Careful or Autopilot.",
             )
 
         try:
@@ -248,7 +248,7 @@ class McpBridge(QObject):
         return out
 
     def _execute_on_main(self, name: str, args: dict[str, Any], cancel_ev: threading.Event) -> dict[str, Any]:
-        self._log(f"Running {humanize_tool_call(name, args, lang='en')}")
+        self._log(f"▶ {humanize_tool_call(name, args, lang='en')}")
         t0 = time.monotonic()
         set_active_cancel_event(cancel_ev)
         try:
@@ -264,7 +264,7 @@ class McpBridge(QObject):
         except Exception:
             _LOG.debug("Post-execution digest skipped for %s", name, exc_info=True)
         ok = not (isinstance(res, dict) and res.get("_error"))
-        self._log(f"{'Finished' if ok else 'Failed'} {name} in {time.monotonic() - t0:.1f} s", "info" if ok else "warning")
+        self._log(f"{'✓' if ok else '✗'} {name} · {time.monotonic() - t0:.1f} s", "info" if ok else "warning")
         return res
 
     def _prefetch(self, name: str, args: dict[str, Any], net_config: dict[str, Any]) -> dict[str, Any] | None:

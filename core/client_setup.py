@@ -252,6 +252,22 @@ CLIENTS: "tuple[ClientInfo, ...]" = (
 )
 
 
+def identify_client(raw_name: str) -> "tuple[str, str]":
+    """Maps an MCP `clientInfo.name` to (client key, friendly title). Unknown clients keep their own name."""
+    low = str(raw_name or "").strip().lower()
+    if not low:
+        return "other", "Unknown client"
+    if "antigravity" in low or "jetski" in low or "gemini" in low:
+        return "antigravity", "Antigravity"
+    if "claude" in low:
+        return "claude", "Claude Code"
+    if "codex" in low:
+        return "codex", "Codex CLI"
+    if "inspector" in low:
+        return "other", "MCP Inspector"
+    return "other", str(raw_name).strip()
+
+
 def generic_manual(port: int, bridge_script: str) -> str:
     return (
         f"Endpoint:   {mcp_url(port)}\n"

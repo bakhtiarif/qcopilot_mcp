@@ -93,16 +93,34 @@ class McpProtocol:
 
     def open_session(self, client_info: dict[str, Any] | None) -> str:
         sid = uuid.uuid4().hex
+        now = time.time()
         with self._lock:
-            self._sessions[sid] = {"client": dict(client_info or {}), "opened": time.time()}
+            self._sessions[sid] = {"client": dict(client_info or {}), "opened": now, "last_seen": now, "calls": 0}
         return sid
 
     def touch_session(self, sid: str) -> str:
         """Unknown / missing ids are adopted leniently (e.g. after a QGIS restart)."""
         sid = str(sid or "").strip() or "anonymous"
+        now = time.time()
         with self._lock:
-            self._sessions.setdefault(sid, {"client": {}, "opened": time.time()})
+            sess = self._sessions.setdefault(sid, {"client": {}, "opened": now, "last_seen": now, "calls": 0})
+            sess["last_seen"] = now
         return sid
+
+    def sessions_snapshot(self) -> list[dict[str, Any]]:
+        """Copy of every known session: client name/version, opened, last_seen (epoch s) and tool calls."""
+        with self._lock:
+            return [
+                {
+                    "id": sid,
+                    "client": str((s.get("client") or {}).get("name") or ""),
+                    "version": str((s.get("client") or {}).get("version") or ""),
+                    "opened": s.get("opened", 0.0),
+                    "last_seen": s.get("last_seen", 0.0),
+                    "calls": s.get("calls", 0),
+                }
+                for sid, s in self._sessions.items()
+            ]
 
     def close_session(self, sid: str) -> None:
         with self._lock:
@@ -197,6 +215,9 @@ class McpProtocol:
                 self.calls_total += 1
                 self.last_call = name
                 self.last_call_at = time.time()
+                sess = self._sessions.get(session_id)
+                if sess is not None:
+                    sess["calls"] = sess.get("calls", 0) + 1
             return self._backend.call_tool(session_id, name, args)
         if method in ("resources/list", "resources/templates/list"):
             return {"resources": []} if method == "resources/list" else {"resourceTemplates": []}

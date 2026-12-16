@@ -2,14 +2,15 @@
 """
 QGIS Plugin Lifecycle for Q-Copilot MCP (`plugin.py`).
 
-Q-Copilot MCP is a headless companion to the Q-Copilot chat plugin: it has no chat panel and no
-LLM of its own. It exposes the Q-Copilot QGIS tool suite to external agents (Claude Code, Codex
-CLI, Antigravity, ...) through a local Model Context Protocol server.
+Q-Copilot MCP is a headless companion to the Q-Copilot chat plugin: it has no chat and no LLM of
+its own. It exposes the Q-Copilot QGIS tool suite to external agents (Antigravity, Claude Code,
+Codex CLI, ...) through a local Model Context Protocol server.
 
 UI surface (QGIS 3.28 - 4.99, Qt5 & Qt6):
-- Toolbar button: start/stop the MCP server (checked = running)
-- Plugins > Q-Copilot MCP: MCP Server settings, Connected Folders, QGIS Browser Data Connections,
-  Undo last agent change, About
+- Toolbar icon: shows / hides the Q-Copilot MCP dock (checked = dock visible)
+- Dock (under the Layers panel by default): server ON/OFF switch, connected agents, permission
+  mode, activity log, shortcuts to folders / data connections / undo / settings / about
+- Plugins > Q-Copilot MCP: the same panel toggle, settings and about
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import logging
 import os
 from typing import Any
 
+from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 
 try:
@@ -25,7 +27,7 @@ try:
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 
-from .core.compat import exec_dialog, get_plugin_metadata
+from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
 from .core.mcp_bridge import McpBridge
 from .core.mcp_checkpoints import McpCheckpoints
 from .core.mcp_server import McpHttpServer
@@ -35,6 +37,7 @@ from .ui.about_dialog import AboutDialog
 from .ui.connections_dialog import BrowserConnectionsDialog
 from .ui.folders_dialog import ConnectedFoldersDialog
 from .ui.mcp_dialog import McpServerDialog
+from .ui.mcp_panel import McpDockPanel
 from .ui.theme import make_vector_icon
 
 _LOG = logging.getLogger("q_copilot_mcp")
@@ -55,8 +58,8 @@ class QCopilotMcpPlugin:
 
         self.toolbar = None
         self.actions: list[QAction] = []
-        self.action_toggle: QAction | None = None
-        self.action_undo: QAction | None = None
+        self.action_panel: QAction | None = None
+        self.dock: McpDockPanel | None = None
         self.mcp_bridge: McpBridge | None = None
         self.mcp_server: McpHttpServer | None = None
         self._mcp_error = ""
@@ -79,42 +82,56 @@ class QCopilotMcpPlugin:
         return act
 
     def initGui(self) -> None:
-        icon = self._plugin_icon()
-        self.action_toggle = self._add_action(icon, "Q-Copilot MCP Server", self._on_toggle_server)
-        self.action_toggle.setCheckable(True)
-        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Connect AI Agents (Antigravity / Claude Code / Codex)...", self._open_mcp)
-        self._add_action(make_vector_icon("folder", "#14B8A6", 18), "Connected Folders...", self._open_folders)
-        self._add_action(make_vector_icon("database", "#14B8A6", 18), "QGIS Browser Data Connections...", self._open_connections)
-        self.action_undo = self._add_action(make_vector_icon("undo", "#14B8A6", 18), "Undo last agent change", self._undo_last)
+        self.action_panel = self._add_action(self._plugin_icon(), "Q-Copilot MCP Panel", self._toggle_dock)
+        self.action_panel.setCheckable(True)
+        self.action_panel.setToolTip("Q-Copilot MCP — let AI agents (Antigravity, Claude Code, Codex) work in QGIS")
+        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Settings (port, manual agent setup)...", self.open_settings)
         ver = get_plugin_metadata().get("version") or ""
-        self._add_action(make_vector_icon("info", "#14B8A6", 18), f"About Q-Copilot MCP (v{ver})..." if ver else "About Q-Copilot MCP...", self._open_about)
+        self._add_action(make_vector_icon("info", "#14B8A6", 18), f"About Q-Copilot MCP (v{ver})..." if ver else "About Q-Copilot MCP...", self.open_about)
+
+        self.mcp_bridge = McpBridge(
+            self.settings,
+            self.registry,
+            checkpoint_cb=self.checkpoints.capture,
+            parent_window_provider=self._main_window,
+        )
 
         if self.iface is not None:
             self.toolbar = self.iface.addToolBar(self.TITLE)
             if self.toolbar is not None:
                 self.toolbar.setObjectName("QCopilotMCPToolbar")
-                self.toolbar.addAction(self.action_toggle)
+                self.toolbar.addAction(self.action_panel)
             for act in self.actions:
                 self.iface.addPluginToMenu(self.MENU_NAME, act)
 
+        self._create_dock()
+        self.mcp_bridge.activity.connect(self._on_activity)
+
         if self.settings.mcp_enabled:
             ok, msg = self._start_mcp()
-            if not ok:
-                self._push_message(msg, warning=True, with_button=True)
-            elif not self.settings.mcp_onboarded:
-                self.settings.mcp_onboarded = True
-                self._push_message(
-                    "Ready. Connect Antigravity, Claude Code or Codex to QGIS with one click.",
-                    with_button=True,
-                )
-        self._sync_toggle()
+            self._on_activity(msg if ok else f"⚠ {msg}")
+        first_run = not self.settings.mcp_onboarded
+        if first_run:
+            self.settings.mcp_onboarded = True
+        # First run: open the panel so the user immediately sees the switch and the Connect buttons.
+        self._set_dock_visible(first_run or self.settings.get("dock_visible", "false") == "true")
 
     def unload(self) -> None:
         self._stop_mcp()
         if self.mcp_bridge is not None:
+            try:
+                self.mcp_bridge.activity.disconnect(self._on_activity)
+            except (TypeError, RuntimeError):
+                pass
             self.mcp_bridge.shutdown()
             self.mcp_bridge.deleteLater()
             self.mcp_bridge = None
+        if self.dock is not None:
+            self.dock.shutdown()
+            if self.iface is not None:
+                self.iface.removeDockWidget(self.dock)
+            self.dock.deleteLater()
+            self.dock = None
         if self.iface is not None:
             for act in self.actions:
                 try:
@@ -127,29 +144,63 @@ class QCopilotMcpPlugin:
         self.actions.clear()
         self.checkpoints.cleanup()
 
+    # ------------------------------------------------------------------ dock
+    def _create_dock(self) -> None:
+        mw = self._main_window()
+        self.dock = McpDockPanel(self, self.plugin_dir, mw)
+        self.dock.visibilityChanged.connect(self._on_dock_visibility)
+        if self.iface is None or mw is None:
+            return
+        from qgis.PyQt.QtWidgets import QDockWidget
+
+        left = qt_enum(Qt, "DockWidgetArea.LeftDockWidgetArea", "LeftDockWidgetArea")
+        vertical = qt_enum(Qt, "Orientation.Vertical", "Vertical")
+        layers = mw.findChild(QDockWidget, "Layers")
+        if layers is not None and not layers.isFloating():
+            # Same side as the Layers panel, stacked directly underneath it.
+            mw.addDockWidget(mw.dockWidgetArea(layers), self.dock)
+            mw.splitDockWidget(layers, self.dock, vertical)
+        else:
+            self.iface.addDockWidget(left, self.dock)
+        self.dock.hide()
+
+    def _set_dock_visible(self, visible: bool) -> None:
+        if self.dock is None:
+            return
+        if visible:
+            self.dock.show()
+            self.dock.raise_()
+        else:
+            self.dock.hide()
+
+    def _toggle_dock(self) -> None:
+        self._set_dock_visible(self.dock is not None and not self.dock.isVisible())
+
+    def _on_dock_visibility(self, visible: bool) -> None:
+        if self.action_panel is not None:
+            self.action_panel.setChecked(bool(visible))
+        self.settings.set("dock_visible", "true" if visible else "false")
+
+    def _on_activity(self, text: str) -> None:
+        if self.dock is not None:
+            self.dock.add_activity(text)
+
     # ------------------------------------------------------------------ MCP server
     def _start_mcp(self) -> tuple[bool, str]:
         self._stop_mcp()
-        if self.mcp_bridge is None:
-            self.mcp_bridge = McpBridge(
-                self.settings,
-                self.registry,
-                checkpoint_cb=self.checkpoints.capture,
-                parent_window_provider=self._main_window,
-            )
         port = self.settings.mcp_port
         server = McpHttpServer(self.mcp_bridge, port=port)
         try:
             server.start()
-        except OSError as exc:
+        except OSError:
             self._mcp_error = (
                 f"Port {port} is already in use (maybe another QGIS window runs Q-Copilot MCP). "
-                "Open Plugins > Q-Copilot MCP > Connect AI Agents, choose another port and click Apply."
+                "Choose another port in Settings."
             )
             return False, self._mcp_error
         self.mcp_server = server
         self._mcp_error = ""
-        return True, f"MCP server running at {server.url}"
+        return True, f"MCP server ON at {server.url}"
 
     def _stop_mcp(self) -> None:
         server, self.mcp_server = self.mcp_server, None
@@ -174,71 +225,41 @@ class QCopilotMcpPlugin:
             "tools": len(self.mcp_bridge.list_tools()) if self.mcp_bridge is not None else 0,
         }
 
+    def sessions_snapshot(self) -> list[dict[str, Any]]:
+        srv = self.mcp_server
+        return srv.protocol.sessions_snapshot() if srv is not None and srv.running else []
+
     def apply_mcp(self, enabled: bool, port: int) -> tuple[bool, str]:
         self.settings.mcp_port = int(port)
         self.settings.mcp_enabled = bool(enabled)
         if not enabled:
             self._stop_mcp()
             self._mcp_error = ""
-            result = (True, "MCP server stopped")
+            result = (True, "MCP server OFF")
         else:
             result = self._start_mcp()
-        self._sync_toggle()
+        if self.dock is not None:
+            self.dock.refresh()
         return result
 
-    def _sync_toggle(self) -> None:
-        if self.action_toggle is None:
-            return
-        running = self.mcp_server is not None and self.mcp_server.running
-        self.action_toggle.setChecked(running)
-        self.action_toggle.setToolTip(
-            f"Q-Copilot MCP server: running at {self.mcp_server.url} (click to stop)" if running and self.mcp_server
-            else "Q-Copilot MCP server: stopped (click to start)"
-        )
-
-    def _on_toggle_server(self, checked: bool) -> None:
-        ok, msg = self.apply_mcp(bool(checked), self.settings.mcp_port)
-        self._push_message(msg, warning=not ok)
-
-    # ------------------------------------------------------------------ menu actions
-    def _open_mcp(self) -> None:
+    # ------------------------------------------------------------------ actions (dock + menu)
+    def open_settings(self) -> None:
         exec_dialog(McpServerDialog(self, self._main_window()))
-        self._sync_toggle()
+        if self.dock is not None:
+            self.dock.refresh()
 
-    def _open_folders(self) -> None:
+    def open_folders(self) -> None:
         exec_dialog(ConnectedFoldersDialog(self.settings, self._main_window()))
 
-    def _open_connections(self) -> None:
+    def open_connections(self) -> None:
         exec_dialog(BrowserConnectionsDialog(self.settings, self._main_window()))
 
-    def _undo_last(self) -> None:
+    def undo_last(self) -> None:
         if self.checkpoints.count == 0:
-            self._push_message("No agent changes to undo in this QGIS session.")
+            self._on_activity("Nothing to undo: no agent changes in this QGIS session.")
             return
         ok, msg = self.checkpoints.restore_latest()
-        self._push_message(msg, warning=not ok)
+        self._on_activity(msg if ok else f"⚠ {msg}")
 
-    def _open_about(self) -> None:
+    def open_about(self) -> None:
         exec_dialog(AboutDialog(self._main_window()))
-
-    def _push_message(self, text: str, warning: bool = False, with_button: bool = False) -> None:
-        if self.iface is None:
-            return
-        try:
-            bar = self.iface.messageBar()
-            if not with_button:
-                (bar.pushWarning if warning else bar.pushInfo)(self.TITLE, text)
-                return
-            from qgis.core import Qgis
-            from qgis.PyQt.QtWidgets import QPushButton
-
-            from .core.compat import qt_enum
-
-            item = bar.createMessage(self.TITLE, text)
-            btn = QPushButton("Connect AI agents…" if not warning else "Open MCP settings…", item)
-            btn.clicked.connect(self._open_mcp)
-            item.layout().addWidget(btn)
-            level = qt_enum(Qgis, "MessageLevel.Warning" if warning else "MessageLevel.Info", "Warning" if warning else "Info")
-            bar.pushWidget(item, level, 0)
-        except Exception:
-            _LOG.debug("messageBar unavailable: %s", text)
