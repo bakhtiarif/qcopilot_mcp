@@ -188,7 +188,7 @@ class BrowserConnectionsDialog(QDialog):
         root.addWidget(self._table, 1)
 
         abar = QHBoxLayout()
-        btn_add_svc = QPushButton("+ Add OGC / STAC / Tile Service...", self)
+        btn_add_svc = QPushButton("Add OGC / STAC / Tile Service…", self)
         btn_add_svc.clicked.connect(self._on_quick_add_service)
         btn_en_sel = QPushButton("Enable Visible", self)
         btn_en_sel.clicked.connect(lambda: self._set_visible_enabled(True))

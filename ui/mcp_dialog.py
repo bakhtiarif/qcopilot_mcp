@@ -133,7 +133,7 @@ class McpServerDialog(QDialog):
         lay.addWidget(agents)
 
         # --- manual setup (collapsed)
-        self._btn_manual = QPushButton("Show manual setup ▸", self)
+        self._btn_manual = QPushButton("Show Manual Setup ▸", self)
         self._btn_manual.setCheckable(True)
         self._btn_manual.toggled.connect(self._toggle_manual)
         lay.addWidget(self._btn_manual)
@@ -143,7 +143,7 @@ class McpServerDialog(QDialog):
 
         b_row = QHBoxLayout()
         b_row.addStretch(1)
-        self._btn_copy = QPushButton("Copy snippet", self)
+        self._btn_copy = QPushButton("Copy Snippet", self)
         self._btn_copy.setVisible(False)
         self._btn_copy.clicked.connect(self._copy_current_snippet)
         b_row.addWidget(self._btn_copy)
@@ -229,7 +229,7 @@ class McpServerDialog(QDialog):
         if ok:
             QMessageBox.information(self, "Q-Copilot MCP", f"{msg}\n\nNext step: {client.after_connect_hint}")
         else:
-            QMessageBox.warning(self, "Q-Copilot MCP", f"{msg}\n\nYou can also use “Show manual setup”.")
+            QMessageBox.warning(self, "Q-Copilot MCP", f"{msg}\n\nYou can also use “Show Manual Setup”.")
 
     def _apply(self) -> None:
         old_port = self._port
@@ -248,7 +248,7 @@ class McpServerDialog(QDialog):
     def _toggle_manual(self, show: bool) -> None:
         self._tabs.setVisible(show)
         self._btn_copy.setVisible(show)
-        self._btn_manual.setText("Hide manual setup ▾" if show else "Show manual setup ▸")
+        self._btn_manual.setText("Hide Manual Setup ▾" if show else "Show Manual Setup ▸")
 
     def _copy_current_snippet(self) -> None:
         ed = self._tabs.currentWidget()

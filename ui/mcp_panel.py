@@ -240,8 +240,8 @@ class McpDockPanel(_BaseDock):
         for icon, tip, slot in (
             ("folder", "Connected Folders — choose which folders agents may read/write", self._ctl.open_folders),
             ("database", "QGIS Browser Data Connections — choose which databases/services agents may use", self._ctl.open_connections),
-            ("undo", "Undo last agent change (restore the last checkpoint)", self._ctl.undo_last),
-            ("shield", "Settings — port and manual setup for other agents", self._ctl.open_settings),
+            ("undo", "Undo Last Agent Change (restore the last checkpoint)", self._ctl.undo_last),
+            ("shield", "Server Settings — port and manual setup for other agents", self._ctl.open_settings),
             ("info", "About Q-Copilot MCP", self._ctl.open_about),
         ):
             b = QToolButton(root)

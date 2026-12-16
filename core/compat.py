@@ -223,7 +223,7 @@ def exec_dialog(dialog: Any) -> int:
 def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
     """
     Constructs a `QgsField` cleanly across both Qt6 (`QMetaType.Type`) and Qt5 (`QVariant`).
-    `kind`: 'double' | 'int' | 'long' | 'bool' | 'string'
+    `kind`: 'double' | 'int' | 'long' | 'bool' | 'string' | 'date' | 'datetime'
     """
     from qgis.core import QgsField
     from qgis.PyQt import QtCore
@@ -231,7 +231,10 @@ def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
     k = kind.strip().lower()
     qmetatype = getattr(QtCore, "QMetaType", None)
     mt_enum = getattr(qmetatype, "Type", None) if qmetatype is not None else None
-    type_name = "double" if k in ("double", "float") else ("integer" if k in ("int", "integer", "long") else "text")
+    type_name = {
+        "double": "double", "float": "double", "int": "integer", "integer": "integer", "long": "integer64",
+        "bool": "boolean", "date": "date", "datetime": "datetime",
+    }.get(k, "text")
 
     if mt_enum is not None:
         type_map = {
@@ -242,6 +245,8 @@ def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
             "long": getattr(mt_enum, "LongLong", None),
             "bool": getattr(mt_enum, "Bool", None),
             "string": getattr(mt_enum, "QString", None),
+            "date": getattr(mt_enum, "QDate", None),
+            "datetime": getattr(mt_enum, "QDateTime", None),
         }
         mt_val = type_map.get(k) or getattr(mt_enum, "QString", None)
         if mt_val is not None:
@@ -260,6 +265,8 @@ def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
         "long": getattr(v_owner, "LongLong"),
         "bool": getattr(v_owner, "Bool"),
         "string": getattr(v_owner, "String"),
+        "date": getattr(v_owner, "Date"),
+        "datetime": getattr(v_owner, "DateTime"),
     }
     v_val = v_map.get(k, getattr(v_owner, "String"))
     return QgsField(name, v_val, type_name, length, prec)

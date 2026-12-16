@@ -85,10 +85,10 @@ class QCopilotMcpPlugin:
         self.action_panel = self._add_action(self._plugin_icon(), "Q-Copilot MCP Panel", self._toggle_dock)
         self.action_panel.setCheckable(True)
         self.action_panel.setToolTip("Q-Copilot MCP — let AI agents (Antigravity, Claude Code, Codex) work in QGIS")
-        self._add_action(make_vector_icon("layers", "#14B8A6", 18), "Move panel under Layers", self._move_dock_under_layers)
-        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Settings (port, manual agent setup)...", self.open_settings)
+        self._add_action(make_vector_icon("layers", "#14B8A6", 18), "Move Panel under Layers", self._move_dock_under_layers)
+        self._add_action(make_vector_icon("shield", "#14B8A6", 18), "Server Settings…", self.open_settings)
         ver = get_plugin_metadata().get("version") or ""
-        self._add_action(make_vector_icon("info", "#14B8A6", 18), f"About Q-Copilot MCP (v{ver})..." if ver else "About Q-Copilot MCP...", self.open_about)
+        self._add_action(make_vector_icon("info", "#14B8A6", 18), f"About Q-Copilot MCP (v{ver})…" if ver else "About Q-Copilot MCP…", self.open_about)
 
         self.mcp_bridge = McpBridge(
             self.settings,

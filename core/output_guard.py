@@ -222,6 +222,7 @@ _EN_PROMPT_WORDS_RE = re.compile(
 # Trivial UI/view-only tools that must NOT emit next-action recommendation chips
 _TRIVIAL_VIEW_TOOLS = frozenset({
     "zoom_to_layer",
+    "set_map_view",
     "set_layer_visibility",
     "manage_bookmarks_and_themes",
 })
@@ -375,6 +376,39 @@ def humanize_tool_call(tool_name: str, args: dict[str, Any] | None = None, lang:
         params = a.get("parameters") if isinstance(a.get("parameters"), dict) else {}
         return _humanize_processing_alg(str(a.get("algorithm") or ""), params, str(a.get("output_name") or ""), is_id)
 
+    if tname == "get_user_context":
+        return "Membaca layer aktif, seleksi & tampilan peta" if is_id else "Reading active layer, selection and map view"
+    if tname == "set_map_view":
+        zm = str(a.get("zoom") or "").lower()
+        if zm:
+            return f"Navigasi map canvas (zoom {zm})" if is_id else f"Map Canvas: Zoom {zm.title()}"
+        sc = a.get("scale")
+        return (f"Navigasi map canvas ke skala 1:{sc}" if sc else "Navigasi map canvas") if is_id else (f"Map Canvas: scale 1:{sc}" if sc else "Navigating the Map Canvas")
+    if tname == "edit_features":
+        act = str(a.get("action") or "edit").lower()
+        verb_id = {"add": "Menambah", "update": "Mengubah", "delete": "Menghapus"}.get(act, "Mengedit")
+        verb_en = {"add": "Adding", "update": "Updating", "delete": "Deleting"}.get(act, "Editing")
+        return f"{verb_id} feature pada {lyr or 'layer aktif'}" if is_id else f"{verb_en} features on {lyr or 'active layer'}"
+    if tname == "manage_layer_editing":
+        act = str(a.get("action") or "status").lower()
+        en = {"start": "Toggle Editing", "save": "Save Layer Edits", "rollback": "Rollback Edits", "status": "Checking pending edits"}.get(act, act)
+        return f"{en} ({lyr or 'layer aktif'})" if is_id else f"{en} ({lyr or 'active layer'})"
+    if tname == "calculate_field":
+        return f"Field Calculator: {fld or 'field'} pada {lyr or 'layer aktif'}" if is_id else f"Field Calculator: {fld or 'field'} on {lyr or 'active layer'}"
+    if tname == "manage_fields":
+        act = str(a.get("action") or "").lower()
+        return f"Mengelola field ({act}) pada {lyr or 'layer aktif'}" if is_id else f"Fields: {act} on {lyr or 'active layer'}"
+    if tname == "set_layer_properties":
+        return f"Mengubah Layer Properties {lyr or 'layer aktif'}" if is_id else f"Layer Properties: {lyr or 'active layer'}"
+    if tname == "save_project":
+        return (f"Menyimpan project ke {fpath}" if fpath else "Menyimpan project") if is_id else (f"Save Project As {fpath}" if fpath else "Save Project")
+    if tname == "open_project":
+        return f"Membuka project {fpath}" if is_id else f"Open Project {fpath}"
+    if tname == "new_project":
+        return "Membuat project baru" if is_id else "New Project"
+    if tname == "set_project_crs":
+        crs = _short_name(a.get("crs"), 20)
+        return f"Mengatur CRS project ke {crs}" if is_id else f"Project CRS: {crs}"
     if tname == "get_project_context":
         return "Membaca konteks project QGIS aktif" if is_id else "Reading active QGIS project context"
     if tname == "list_layers":

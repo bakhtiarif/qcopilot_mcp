@@ -7,6 +7,7 @@ from ..core.settings import SettingsStore
 from ..core.tool_registry import ToolRegistry
 from .browser_connection_tools import register_browser_connection_tools
 from .cartography_layout_tools import register_cartography_layout_tools
+from .editing_tools import register_editing_tools
 from .geoqc_tools import register_geoqc_tools
 from .open_geodata_tools import register_open_geodata_tools
 from .processing_tools import register_processing_tools
@@ -19,6 +20,7 @@ def build_default_registry(settings: SettingsStore | None = None) -> ToolRegistr
     store = settings or SettingsStore()
     reg = ToolRegistry()
     register_project_tools(reg)
+    register_editing_tools(reg, store)
     register_processing_tools(reg)
     register_spatial_macro_tools(reg, store)
     register_geoqc_tools(reg, store)

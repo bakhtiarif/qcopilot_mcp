@@ -72,7 +72,7 @@ class ConnectedFoldersDialog(QDialog):
         root.addWidget(self._table, 1)
 
         actions = QHBoxLayout()
-        btn_add = QPushButton("+ Add Folder...", self)
+        btn_add = QPushButton("Add Folder…", self)
         btn_add.clicked.connect(self._on_add_folder)
         btn_enable_all = QPushButton("Enable All", self)
         btn_enable_all.clicked.connect(lambda: self._set_all_enabled(True))
