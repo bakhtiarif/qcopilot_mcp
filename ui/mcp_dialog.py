@@ -36,7 +36,7 @@ BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "mcp_stdio_bridge.py").replace("\\", "
 PERMISSION_MODES = (
     ("ask", "Ask: read-only, every change is refused"),
     ("careful", "Careful: approve each change in a QGIS dialog (recommended)"),
-    ("autopilot", "Autopilot: run changes without asking (checkpoint still captured)"),
+    ("autopilot", "Autopilot: run changes without asking"),
 )
 _STATUS_TEXT = {
     client_setup.NOT_FOUND: ("○", "#9CA3AF", "Not detected on this computer"),

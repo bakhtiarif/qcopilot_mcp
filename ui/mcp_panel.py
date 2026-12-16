@@ -4,8 +4,8 @@ Q-Copilot MCP dock panel (`ui/mcp_panel.py`).
 
 Opened from the toolbar icon and docked under the QGIS Layers panel by default. It shows:
 - a large ON/OFF switch that starts/stops the local MCP server,
-- which AI agents (Antigravity, Claude Code, Codex, others) are connected, set up, or missing,
-- the permission mode, a live activity log, and shortcuts (folders, data, undo, settings).
+- an AI agent dropdown (Antigravity, Claude Code, Codex, others) with each agent's status and a Connect button,
+- the Permission mode, a live activity log, and shortcuts (folders, data connections, settings, about).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 from typing import Any, Protocol
 
 from qgis.PyQt.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
-from qgis.PyQt.QtGui import QColor, QIcon, QPainter
+from qgis.PyQt.QtGui import QColor, QIcon, QPainter, QPixmap
 from qgis.PyQt.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -71,8 +71,6 @@ class PanelController(Protocol):
 
     def open_connections(self) -> None: ...
 
-    def undo_last(self) -> None: ...
-
     def open_about(self) -> None: ...
 
 
@@ -126,6 +124,25 @@ def _dot(color: str) -> str:
     return f"<span style='color:{color}; font-size:15px;'>●</span>"
 
 
+_DOT_ICONS: dict[str, QIcon] = {}
+
+
+def _dot_icon(color: str) -> QIcon:
+    """Small colored status dot for the agent dropdown."""
+    icon = _DOT_ICONS.get(color)
+    if icon is None:
+        pix = QPixmap(12, 12)
+        pix.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pix)
+        p.setRenderHint(qt_enum(QPainter, "RenderHint.Antialiasing", "Antialiasing"))
+        p.setPen(qt_enum(Qt, "PenStyle.NoPen", "NoPen"))
+        p.setBrush(QColor(color))
+        p.drawEllipse(QRectF(1, 1, 10, 10))
+        p.end()
+        icon = _DOT_ICONS[color] = QIcon(pix)
+    return icon
+
+
 class McpDockPanel(_BaseDock):
     """Main dock of the Q-Copilot MCP plugin."""
 
@@ -138,8 +155,8 @@ class McpDockPanel(_BaseDock):
         self._settings = controller.settings
         self._plugin_dir = plugin_dir
         self._pal: ThemePalette = detect_qgis_theme()
-        self._agent_rows: dict[str, tuple[QLabel, QLabel, QPushButton]] = {}
-        self._other_box: QLabel | None = None
+        self._agent_state: dict[str, dict[str, Any]] = {}
+        self._agent_picked = False  # True once the user chose an agent in the dropdown
         self._seen_sessions: set[str] = set()
         self._build_ui()
         self.apply_theme()
@@ -191,33 +208,35 @@ class McpDockPanel(_BaseDock):
         s_lay.setColumnStretch(0, 1)
         lay.addWidget(server)
 
-        # agents card
+        # agents card: one dropdown instead of a row per agent
         lay.addWidget(self._section("AI agents"))
         agents = QFrame(root)
         agents.setObjectName("McpCard")
-        a_lay = QGridLayout(agents)
-        a_lay.setContentsMargins(12, 8, 12, 8)
-        a_lay.setHorizontalSpacing(8)
-        a_lay.setVerticalSpacing(6)
-        for i, client in enumerate(client_setup.CLIENTS):
-            dot = QLabel(agents)
-            name = QLabel(f"<b>{html.escape(client.title)}</b><br><span style='color:{self._pal.text_muted};'>…</span>", agents)
-            name.setWordWrap(True)
-            btn = QPushButton("Connect", agents)
-            btn.clicked.connect(lambda _=False, c=client: self._connect(c))
-            a_lay.addWidget(dot, i, 0, qt_enum(Qt, "AlignmentFlag.AlignTop", "AlignTop"))
-            a_lay.addWidget(name, i, 1)
-            a_lay.addWidget(btn, i, 2, qt_enum(Qt, "AlignmentFlag.AlignVCenter", "AlignVCenter"))
-            self._agent_rows[client.key] = (dot, name, btn)
-        self._other_box = QLabel(agents)
-        self._other_box.setWordWrap(True)
-        a_lay.addWidget(self._other_box, len(client_setup.CLIENTS), 0, 1, 3)
-        a_lay.setColumnStretch(1, 1)
+        a_lay = QVBoxLayout(agents)
+        a_lay.setContentsMargins(12, 8, 12, 10)
+        a_lay.setSpacing(6)
+        self._lbl_agents_summary = QLabel(agents)
+        self._lbl_agents_summary.setWordWrap(True)
+        a_lay.addWidget(self._lbl_agents_summary)
+        self._cb_agent = QComboBox(agents)
+        self._cb_agent.setToolTip("Choose an AI agent to see its status and connect it to QGIS")
+        for client in client_setup.CLIENTS:
+            self._cb_agent.addItem(_dot_icon(_GREY), client.title, client.key)
+        self._cb_agent.activated.connect(self._on_agent_picked)
+        a_lay.addWidget(self._cb_agent)
+        row = QHBoxLayout()
+        self._lbl_agent_status = QLabel(agents)
+        self._lbl_agent_status.setWordWrap(True)
+        row.addWidget(self._lbl_agent_status, 1)
+        self._btn_agent = QPushButton("Connect", agents)
+        self._btn_agent.clicked.connect(self._connect_selected)
+        row.addWidget(self._btn_agent, 0, qt_enum(Qt, "AlignmentFlag.AlignVCenter", "AlignVCenter"))
+        a_lay.addLayout(row)
         lay.addWidget(agents)
 
         # permission mode
         perm_row = QHBoxLayout()
-        perm_row.addWidget(QLabel("Agents may:", root))
+        perm_row.addWidget(QLabel("Permission:", root))
         self._cb_perm = QComboBox(root)
         for key, _label in PERMISSION_MODES:
             self._cb_perm.addItem(SHORT_PERMISSION_LABELS.get(key, key), key)
@@ -240,7 +259,6 @@ class McpDockPanel(_BaseDock):
         for icon, tip, slot in (
             ("folder", "Connected Folders — choose which folders agents may read/write", self._ctl.open_folders),
             ("database", "QGIS Browser Data Connections — choose which databases/services agents may use", self._ctl.open_connections),
-            ("undo", "Undo Last Agent Change (restore the last checkpoint)", self._ctl.undo_last),
             ("shield", "Server Settings — port and manual setup for other agents", self._ctl.open_settings),
             ("info", "About Q-Copilot MCP", self._ctl.open_about),
         ):
@@ -288,8 +306,7 @@ class McpDockPanel(_BaseDock):
         if running:
             self._lbl_server.setText(
                 f"{_dot(_GREEN)} <b>ON</b> · <code>{html.escape(st.get('url', ''))}</code><br>"
-                f"<span style='color:{self._pal.text_muted};'>{st.get('tools', 0)} QGIS tools available · "
-                f"{_calls(st.get('calls', 0))} since QGIS started</span>"
+                f"<span style='color:{self._pal.text_muted};'>{_calls(st.get('calls', 0))} since QGIS started</span>"
             )
             self.setWindowTitle("Q-Copilot MCP — ON")
         else:
@@ -327,45 +344,80 @@ class McpDockPanel(_BaseDock):
             else:
                 cur["calls"] = cur.get("calls", 0) + sess.get("calls", 0)
 
-        muted = self._pal.text_muted
+        state: dict[str, dict[str, Any]] = {}
         for client in client_setup.CLIENTS:
-            dot, name, btn = self._agent_rows[client.key]
             try:
                 cfg = client.status(port)
             except Exception:
                 cfg = client_setup.UNKNOWN
             sess = live.get(client.key)
             if sess is not None and now - sess["last_seen"] <= ACTIVE_WINDOW_SEC:
-                color, text = _GREEN, f"Active now · {_calls(sess['calls'])}"
+                color, text, rank = _GREEN, f"Active now · {_calls(sess['calls'])}", 0
             elif sess is not None:
-                color, text = _GREEN, f"Connected · last activity {_ago(sess['last_seen'])}"
+                color, text, rank = _GREEN, f"Connected · last activity {_ago(sess['last_seen'])}", 1
             elif cfg == client_setup.CONNECTED:
-                color, text = _AMBER, "Set up · waiting for the agent (reload it)" if running else "Set up · turn the server ON"
+                color, text, rank = _AMBER, ("Set up · waiting for the agent (reload it)" if running else "Set up · turn the server ON"), 2
             elif cfg == client_setup.OUTDATED:
-                color, text = _AMBER, "Set up for another port · click Reconnect"
+                color, text, rank = _AMBER, "Set up for another port · click Reconnect", 3
             elif cfg == client_setup.NOT_FOUND:
-                color, text = _GREY, "Not installed on this computer"
+                color, text, rank = _GREY, "Not installed on this computer", 5
             elif cfg == client_setup.UNKNOWN:
-                color, text = _RED, "Config file unreadable · see Settings"
+                color, text, rank = _RED, "Config file unreadable · see Server Settings", 4
             else:
-                color, text = _GREY, "Not set up yet"
-            dot.setText(_dot(color))
-            name.setText(f"<b>{html.escape(client.title)}</b><br><span style='color:{muted};'>{html.escape(text)}</span>")
-            btn.setText("Reconnect" if cfg in (client_setup.CONNECTED, client_setup.OUTDATED) else "Connect")
-            # No button while the agent is live or already set up; show it to connect or fix the port.
-            btn.setVisible(sess is None and cfg != client_setup.CONNECTED)
+                color, text, rank = _GREY, "Not set up yet", 4
+            state[client.key] = {
+                "title": client.title, "color": color, "text": text, "rank": rank, "client": client,
+                "button": ("Reconnect" if cfg in (client_setup.CONNECTED, client_setup.OUTDATED) else "Connect"),
+                # no button while the agent is live or already set up; show it to connect or fix the port
+                "show_button": sess is None and cfg != client_setup.CONNECTED,
+            }
+        for title, o in others.items():
+            state[f"other:{title}"] = {
+                "title": title, "color": _GREEN, "rank": 0 if now - o["last_seen"] <= ACTIVE_WINDOW_SEC else 1,
+                "text": f"Connected · {_calls(o['calls'])} · last activity {_ago(o['last_seen'])}",
+                "client": None, "button": "", "show_button": False,
+            }
+        self._agent_state = state
 
-        if self._other_box is not None:
-            if others:
-                lines = [
-                    f"{_dot(_GREEN)} <b>{html.escape(o['title'])}</b> "
-                    f"<span style='color:{muted};'>· {_calls(o['calls'])} · {_ago(o['last_seen'])}</span>"
-                    for o in others.values()
-                ]
-                self._other_box.setText("<br>".join(lines))
-                self._other_box.setVisible(True)
-            else:
-                self._other_box.setVisible(False)
+        # dropdown items: update in place so an open popup is not reset
+        for key, st in state.items():
+            idx = self._cb_agent.findData(key)
+            if idx < 0:
+                self._cb_agent.addItem(st["title"], key)
+                idx = self._cb_agent.count() - 1
+            self._cb_agent.setItemIcon(idx, _dot_icon(st["color"]))
+            self._cb_agent.setItemData(idx, f"{st['title']}: {st['text']}", qt_enum(Qt, "ItemDataRole.ToolTipRole", "ToolTipRole"))
+        if not self._agent_picked:
+            best = min(state, key=lambda k: state[k]["rank"])
+            self._cb_agent.setCurrentIndex(self._cb_agent.findData(best))
+
+        active = [st["title"] for st in state.values() if st["rank"] <= 1]
+        if active:
+            self._lbl_agents_summary.setText(f"{_dot(_GREEN)} Connected: <b>{html.escape(', '.join(active))}</b>")
+        elif not running:
+            self._lbl_agents_summary.setText(f"{_dot(_GREY)} Server is OFF")
+        else:
+            self._lbl_agents_summary.setText(f"{_dot(_AMBER)} No agent connected yet")
+        self._show_selected_agent()
+
+    def _show_selected_agent(self) -> None:
+        st = self._agent_state.get(str(self._cb_agent.currentData() or ""))
+        if st is None:
+            self._lbl_agent_status.setText("")
+            self._btn_agent.setVisible(False)
+            return
+        self._lbl_agent_status.setText(f"{_dot(st['color'])} <span style='color:{self._pal.text_muted};'>{html.escape(st['text'])}</span>")
+        self._btn_agent.setText(st["button"] or "Connect")
+        self._btn_agent.setVisible(bool(st["show_button"] and st["client"] is not None))
+
+    def _on_agent_picked(self, _idx: int) -> None:
+        self._agent_picked = True
+        self._show_selected_agent()
+
+    def _connect_selected(self) -> None:
+        st = self._agent_state.get(str(self._cb_agent.currentData() or ""))
+        if st is not None and st["client"] is not None:
+            self._connect(st["client"])
 
     # ------------------------------------------------------------------ actions
     def _on_switch(self, checked: bool) -> None:

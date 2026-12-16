@@ -15,7 +15,7 @@ Security model (no token, so clients need zero configuration beyond the URL):
 - `Host` must be a loopback name and any `Origin` must be loopback. Web pages open in a browser
   therefore cannot drive QGIS (DNS-rebinding / cross-site request defence).
 - What an agent may change is governed by the permission mode, the in-QGIS approval dialog,
-  and automatic checkpoints (see `core/mcp_bridge.py`).
+  (see `core/mcp_bridge.py`).
 """
 
 from __future__ import annotations

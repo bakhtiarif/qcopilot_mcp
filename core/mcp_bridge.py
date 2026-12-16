@@ -8,7 +8,7 @@ queued Qt signal and hands the result back with a `threading.Event` - the same p
 original Q-Copilot chat session uses for its own tool calls.
 
 Per tool call:
-1. (main)   permission mode + spatial pre-flight harness + approval dialog + auto-checkpoint
+1. (main)   permission mode + spatial pre-flight harness + approval dialog
 2. (worker) optional pure-Python network prefetch (geocode, OSM, STAC, catalogs)
 3. (main)   `ToolRegistry.execute` + post-execution digest
 Results are converted into MCP `content` blocks (JSON text plus extracted PNG/JPEG images).
@@ -40,7 +40,6 @@ HIDDEN_FROM_MCP = frozenset({"ask_user"})
 PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog"})
 OPEN_WORLD_TOOLS = PREFETCH_TOOLS | {"add_basemap_xyz", "connection_query_or_write", "connection_load_to_canvas"}
 CALL_TIMEOUT_SEC = 600.0
-CHECKPOINT_REFRESH_SEC = 600.0
 MAX_TEXT_CHARS = 200_000
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
@@ -48,9 +47,9 @@ _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop session (live project, layers, map canvas, Processing, layouts, connected folders and QGIS Browser connections).
 1. Start with `get_project_context`, then `get_layer_info` for the layers involved (geometry, CRS, extent, feature count, fields). When the user refers to "this layer", "the selected features", "here" or what is on screen, call `get_user_context` (active layer, selection, Map Canvas view). Ground every statement in tool results.
 2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server's spatial pre-flight harness may reject or auto-heal unsafe calls; read its `_error`, `suggestion` and `_auto_healed` fields and adapt.
-3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools). Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
-4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. A project checkpoint is captured automatically before changes; the user can roll back with the Undo button in the Q-Copilot MCP panel.
-5. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits are not reversed by the panel's Undo. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
+3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools, `identify_at_point`, `measure`, `set_raster_style`, `manage_layer_style`). Use `run_pyqgis` only when no dedicated tool exists. Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
+4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. The Permission setting in the Q-Copilot MCP panel decides this: Ask = read-only, Careful = approve each change, Autopilot = no questions (`run_pyqgis` always asks).
+5. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with the user before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
 6. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one with the Folders / Data Connections buttons in the Q-Copilot MCP panel.
 7. After styling or layout changes, verify with `audit_cartography_and_quality` or `render_map` (returns a PNG image).
 8. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`."""
@@ -95,19 +94,16 @@ class McpBridge(QObject):
         settings: SettingsStore,
         registry: ToolRegistry,
         *,
-        checkpoint_cb: Callable[[str], None] | None = None,
         parent_window_provider: Callable[[], Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._registry = registry
-        self._checkpoint_cb = checkpoint_cb
         self._parent_window_provider = parent_window_provider or (lambda: None)
         self._call_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._approved: dict[str, set[str]] = {}
-        self._last_checkpoint: dict[str, float] = {}
         self._closed = False
         self._job_posted.connect(self._run_job, _queued_connection())
 
@@ -164,7 +160,6 @@ class McpBridge(QObject):
     def session_closed(self, session_id: str) -> None:
         with self._state_lock:
             self._approved.pop(session_id, None)
-            self._last_checkpoint.pop(session_id, None)
 
     def call_tool(self, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         spec = self._registry.get_tool(name)
@@ -209,7 +204,7 @@ class McpBridge(QObject):
             return tool_error(
                 f"Tool `{name}` changes data, but Q-Copilot MCP is in Ask (read-only) mode.",
                 code="READ_ONLY_MODE",
-                suggestion="Ask the user to switch 'Agents may' in the Q-Copilot MCP panel to Careful or Autopilot.",
+                suggestion="Ask the user to change Permission in the Q-Copilot MCP panel to Careful or Autopilot.",
             )
 
         try:
@@ -228,7 +223,7 @@ class McpBridge(QObject):
         with self._state_lock:
             approved = self._approved.setdefault(session_id, set())
         if needs_user_approval(danger, mode, name, spec.always_confirm, approved):
-            decision = self._ask_approval(name, args, danger)
+            decision = self._ask_approval(name, args, danger, allow_session=not spec.always_confirm)
             if decision == "allow_session":
                 with self._state_lock:
                     approved.add(name)
@@ -239,9 +234,6 @@ class McpBridge(QObject):
                     code="USER_DENIED",
                     suggestion="Do not retry automatically; ask the user how to proceed.",
                 )
-
-        if danger != "read":
-            self._maybe_checkpoint(session_id, name)
 
         out: dict[str, Any] = {"args": args, "auto_healed": pf.get("auto_healed") or []}
         if name in PREFETCH_TOOLS:
@@ -281,21 +273,7 @@ class McpBridge(QObject):
             _LOG.debug("MCP prefetch skipped for %s: %s", name, exc)
             return None
 
-    def _maybe_checkpoint(self, session_id: str, tool_name: str) -> None:
-        if self._checkpoint_cb is None:
-            return
-        now = time.monotonic()
-        with self._state_lock:
-            last = self._last_checkpoint.get(session_id)
-            if last is not None and now - last < CHECKPOINT_REFRESH_SEC:
-                return
-            self._last_checkpoint[session_id] = now
-        try:
-            self._checkpoint_cb(f"Before MCP {tool_name}")
-        except Exception:
-            _LOG.debug("MCP auto-checkpoint failed", exc_info=True)
-
-    def _ask_approval(self, name: str, args: dict[str, Any], danger: str) -> str:
+    def _ask_approval(self, name: str, args: dict[str, Any], danger: str, *, allow_session: bool = True) -> str:
         from qgis.PyQt.QtWidgets import QMessageBox
 
         parent = None
@@ -311,12 +289,15 @@ class McpBridge(QObject):
         box.setText(
             f"An external MCP agent wants to run <b>{name}</b> ({danger}).<br><br>"
             f"{_html_escape(humanize_tool_call(name, args, lang='en'))}"
+            + (f"<br><br><b>Purpose:</b> {_html_escape(str(args.get('purpose') or ''))}"
+               f"<pre style='font-size:11px;'>{_html_escape(str(args.get('code') or '')[:2500])}</pre>"
+               if name == "run_pyqgis" else "")
         )
         box.setDetailedText(json.dumps(scrub_payload(args), ensure_ascii=False, indent=2, default=str)[:8000])
         accept_role = qt_enum(QMessageBox, "ButtonRole.AcceptRole", "AcceptRole")
         reject_role = qt_enum(QMessageBox, "ButtonRole.RejectRole", "RejectRole")
         btn_once = box.addButton("Allow once", accept_role)
-        btn_session = box.addButton("Allow for this session", accept_role)
+        btn_session = box.addButton("Allow for this session", accept_role) if allow_session else None
         btn_deny = box.addButton("Deny", reject_role)
         box.setDefaultButton(btn_deny)
         box.setEscapeButton(btn_deny)

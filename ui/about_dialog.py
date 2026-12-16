@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import html
 import os
+from typing import Any
 
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
@@ -13,8 +14,8 @@ from qgis.PyQt.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPlainTextEdit,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -23,10 +24,70 @@ from ..core.compat import get_plugin_metadata, qt_enum
 from .theme import build_dock_stylesheet, detect_qgis_theme, make_vector_icon
 
 
-class AboutDialog(QDialog):
-    """Displays plugin version, author, license, repository links, and changelog directly from `metadata.txt`."""
+# What agents can do, grouped like the QGIS Desktop menus. Built from the live tool registry, so the list always
+# matches the tools the MCP server really exposes; tools missing from these groups are listed under "Other".
+CAPABILITY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Project", ("get_project_context", "get_user_context", "new_project", "open_project", "save_project", "set_project_crs")),
+    ("Map Canvas & View", ("set_map_view", "zoom_to_layer", "identify_at_point", "measure", "render_map",
+                           "manage_bookmarks_and_themes", "configure_3d_tiles")),
+    ("Layers panel & Add Layer", ("list_layers", "get_layer_info", "add_data", "add_basemap_xyz", "manage_layer_tree",
+                                  "set_layer_visibility", "set_layer_properties")),
+    ("Editing & Attribute Table", ("edit_features", "manage_layer_editing", "calculate_field", "manage_fields",
+                                   "select_features", "get_features", "get_field_statistics", "evaluate_expression")),
+    ("Symbology & Labels", ("set_layer_style", "set_raster_style", "apply_cartographic_theme", "set_layer_labels",
+                            "manage_layer_style", "audit_cartography_and_quality")),
+    ("Processing Toolbox", ("list_algorithms", "get_algorithm_help", "run_processing", "prepare_clean_layer",
+                            "spatial_aggregate_smart", "plan_spatial_workflow")),
+    ("Data Quality (GeoQC)", ("geoqc_audit_layer", "geoqc_audit_folder", "geoqc_repair_safely")),
+    ("Print Layouts", ("list_layouts", "create_print_layout", "export_layout")),
+    ("Export", ("export_layer", "export_ogc_geopackage_bundle", "workspace_export_to_folder")),
+    ("Connected Folders", ("workspace_list_folder", "workspace_read_file", "workspace_search_text", "workspace_write_file",
+                           "workspace_manage_files", "workspace_load_to_canvas")),
+    ("Browser: Databases & Web Services", ("connection_list_sources", "connection_inspect_catalog",
+                                           "connection_load_to_canvas", "connection_query_or_write")),
+    ("Online Data", ("fetch_osm_overpass", "search_stac_catalog", "geocode", "reverse_geocode")),
+    ("Python Console", ("run_pyqgis",)),
+)
+_HIDDEN_TOOLS = frozenset({"ask_user"})
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+
+def _first_sentence(text: str) -> str:
+    text = " ".join(str(text or "").replace("`", "").split())
+    for stop in (". ", ": "):
+        cut = text.find(stop)
+        if 20 < cut < 200:
+            return text[: cut + 1].rstrip(":") + ("" if stop == ". " else ".")
+    return text[:200]
+
+
+def capabilities_html(registry: Any, accent: str, muted: str) -> str:
+    """HTML list of every tool the server exposes, grouped by QGIS area."""
+    names = [n for n in registry.tool_names if n not in _HIDDEN_TOOLS]
+    used: set[str] = set()
+    parts: list[str] = []
+    groups = list(CAPABILITY_GROUPS) + [("Other", tuple(n for n in names if not any(n in g for _t, g in CAPABILITY_GROUPS)))]
+    for title, tools in groups:
+        rows = []
+        for name in tools:
+            spec = registry.get_tool(name)
+            if spec is None or name in used or name in _HIDDEN_TOOLS:
+                continue
+            used.add(name)
+            rows.append(f"<li><code style='color:{accent};'>{html.escape(name)}</code> "
+                        f"<span style='color:{muted};'>{html.escape(_first_sentence(spec.description))}</span></li>")
+        if rows:
+            parts.append(f"<p style='margin:8px 0 2px 0;'><b>{html.escape(title)}</b> "
+                         f"<span style='color:{muted};'>({len(rows)})</span></p><ul style='margin:0 0 0 -18px;'>{''.join(rows)}</ul>")
+    head = (f"<p style='margin:0;'><b>{len(used)} tools</b> available to connected agents. Any other QGIS feature "
+            f"(plugins, layout items, temporal controller, mesh…) is reachable through <code>run_pyqgis</code>, "
+            f"which always asks for approval.</p>")
+    return head + "".join(parts)
+
+
+class AboutDialog(QDialog):
+    """Displays plugin version, author, license, repository links, and the agent capabilities (from the tool registry)."""
+
+    def __init__(self, registry: Any = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         meta = get_plugin_metadata(force_reload=True)
         name = meta.get("name") or "Q-Copilot MCP"
@@ -38,11 +99,10 @@ class AboutDialog(QDialog):
         desc = meta.get("description") or ""
         repo = meta.get("repository") or ""
         tracker = meta.get("tracker") or ""
-        changelog = meta.get("changelog") or ""
 
         self.setWindowTitle(f"About {name} — v{version}")
         self.setMinimumWidth(480)
-        self.resize(520, 460)
+        self.resize(600, 640)
 
         pal = detect_qgis_theme()
         self.setStyleSheet(build_dock_stylesheet(pal))
@@ -127,15 +187,14 @@ class AboutDialog(QDialog):
         i_lay.addWidget(meta_lbl)
         lay.addWidget(info_card)
 
-        # Changelog viewer
-        if changelog:
-            cl_hdr = QLabel("<b>Changelog</b>", self)
-            lay.addWidget(cl_hdr)
-            cl_box = QPlainTextEdit(self)
-            cl_box.setReadOnly(True)
-            cl_box.setPlainText(changelog)
-            cl_box.setMinimumHeight(130)
-            lay.addWidget(cl_box, 1)
+        # Capabilities of the tools the server exposes (replaces the changelog)
+        if registry is not None:
+            lay.addWidget(QLabel("<b>What agents can do in QGIS</b>", self))
+            self.capabilities = QTextBrowser(self)
+            self.capabilities.setOpenExternalLinks(False)
+            self.capabilities.setHtml(capabilities_html(registry, pal.accent, pal.text_muted))
+            self.capabilities.setMinimumHeight(260)
+            lay.addWidget(self.capabilities, 1)
 
         # Footer buttons
         btn_row = QHBoxLayout()

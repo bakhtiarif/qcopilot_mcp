@@ -379,6 +379,39 @@ def _manage_layer_tree(args: dict[str, Any]) -> dict[str, Any]:
         stop_and_wait_canvas_rendering()
         proj.removeMapLayer(lyr.id())
         return {"status": "ok", "removed_layer": lname}
+    if action == "set_active_layer":
+        import qgis.utils
+        lyr = resolve_qgis_layer(str(args.get("layer") or ""))
+        if lyr is None:
+            return tool_error("Layer not found.")
+        iface = getattr(qgis.utils, "iface", None)
+        if iface is not None:
+            iface.setActiveLayer(lyr)
+        return {"status": "ok", "active_layer": lyr.name()}
+    if action == "duplicate_layer":
+        from qgis.core import QgsFeatureRequest
+        from qgis.PyQt.QtXml import QDomDocument
+        lyr = resolve_qgis_layer(str(args.get("layer") or ""))
+        if lyr is None:
+            return tool_error("Layer not found.")
+        # Memory layers keep their features only in RAM: materialize a real copy, like Layers panel > Duplicate Layer
+        dup = lyr.materialize(QgsFeatureRequest()) if lyr.providerType() == "memory" and hasattr(lyr, "materialize") else lyr.clone()
+        doc = QDomDocument("qgis")
+        lyr.exportNamedStyle(doc)
+        dup.importNamedStyle(doc)
+        dup.setName(str(args.get("new_name") or f"{lyr.name()} copy"))
+        proj.addMapLayer(dup, False)
+        node = root.findLayer(lyr.id())
+        parent = node.parent() if node is not None else root
+        idx = parent.children().index(node) if node is not None else 0
+        parent.insertLayer(idx, dup)
+        return {"status": "ok", "layer": dup.name(), "id": dup.id()}
+    if action == "rename_group":
+        grp = root.findGroup(str(args.get("group_name") or ""))
+        if grp is None or not args.get("new_name"):
+            return tool_error("rename_group needs an existing `group_name` and a `new_name`.")
+        grp.setName(str(args["new_name"]))
+        return {"status": "ok", "group": grp.name()}
     return tool_error(f"Unsupported action '{action}'.")
 
 
@@ -600,12 +633,13 @@ def register_project_tools(registry: ToolRegistry) -> None:
         name="manage_layer_tree",
         category="project",
         danger="write",
-        description="Organize the QGIS Layers panel: order layers cartographically (Point -> Line -> Polygon -> Raster -> Basemap), create Layer Groups, move layers into groups, or remove a layer.",
+        description="Organize the QGIS Layers panel: order layers cartographically (Point -> Line -> Polygon -> Raster -> Basemap), create or rename Layer Groups, move layers into groups, Set Active Layer, Duplicate Layer, or Remove Layer.",
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["create_group", "move_to_group", "remove_layer", "order_layers"], "description": "Layer tree action."},
-                "layer": {"type": "string", "description": "Layer name or ID (for move_to_group / remove_layer)."},
+                "action": {"type": "string", "enum": ["create_group", "rename_group", "move_to_group", "remove_layer", "order_layers", "set_active_layer", "duplicate_layer"], "description": "Layer tree action."},
+                "layer": {"type": "string", "description": "Layer name or ID (for move_to_group / remove_layer / set_active_layer / duplicate_layer)."},
+                "new_name": {"type": "string", "description": "New name for rename_group or duplicate_layer."},
                 "group_name": {"type": "string", "description": "Optional target Layer Group name."},
             },
             "required": ["action"],

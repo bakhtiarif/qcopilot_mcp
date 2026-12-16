@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Codex CLI, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.3.0
+version=2.4.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -13,7 +13,7 @@ about=
     - One panel under the Layers panel: an ON/OFF switch for the server, which AI agents are connected right now, and Connect buttons for Antigravity, Claude Code, and Codex CLI. No token, JSON editing, or Python install is needed.
     - Local only: listens on 127.0.0.1 and rejects non-loopback Host/Origin headers, so web pages cannot drive QGIS. A pure-stdlib stdio bridge is included for stdio-only clients.
     - Works like a QGIS user: sees the active layer, selection and map view; edits features, runs the Field Calculator, changes Layer Properties, navigates the Map Canvas, and opens or saves projects, with edits kept undoable until saved.
-    - User in control: Ask / Careful / Autopilot permission modes, an in-QGIS approval dialog for every change, automatic project checkpoints, and a one-click "Undo last agent change".
+    - User in control: Ask / Careful / Autopilot permission modes and an in-QGIS approval dialog for every change; PyQGIS code from agents is always shown and approved first.
     - Gold-Standard Spatial Harness: local UTM and Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP aggregation, DE-9IM predicates, ColorBrewer 2.0 cartography, automatic layer ordering, and OGC GeoPackage + SLD + ISO 19157-1 lineage export, with spatial pre-flight checks on every tool call.
     - Connected Folders and QGIS Browser Connections: agents only reach folders you connect (Read-Only or Read and Write) and saved Browser connections you mark Active (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OAPIF, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, SensorThings), with credentials kept in QgsAuthManager.
 
@@ -30,6 +30,12 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,codex,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.4.0
+    - Panel: AI agents in one dropdown with a "Connected:" summary line; "Agents may" renamed to Permission; tool count and the Undo button removed (automatic project checkpoints are gone)
+    - About lists every tool agents can use, grouped like the QGIS menus, instead of the changelog
+    - New tools: identify_at_point (Identify Features), measure (Measure Line / Area), set_raster_style (raster symbology), manage_layer_style (Load / Save / Copy Style, QML and SLD)
+    - manage_layer_tree: Set Active Layer, Duplicate Layer and rename group
+    - run_pyqgis (Python Console) for anything else in QGIS: always asks for approval, even in Autopilot, and shows the code
     2.3.0
     - Agents can now work like a QGIS user: get_user_context (active layer, selection, Map Canvas view, pending edits) and set_map_view (pan, scale, rotation, Zoom Full / Last / Next / to Selection)
     - Feature editing through the edit buffer: edit_features (add / update / delete), manage_layer_editing (Toggle Editing, Save Layer Edits, Rollback Edits), calculate_field (Field Calculator) and manage_fields; edits are undoable with Ctrl+Z until saved

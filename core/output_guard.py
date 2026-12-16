@@ -376,6 +376,18 @@ def humanize_tool_call(tool_name: str, args: dict[str, Any] | None = None, lang:
         params = a.get("parameters") if isinstance(a.get("parameters"), dict) else {}
         return _humanize_processing_alg(str(a.get("algorithm") or ""), params, str(a.get("output_name") or ""), is_id)
 
+    if tname == "identify_at_point":
+        return "Identify Features di titik yang diminta" if is_id else "Identify Features at a point"
+    if tname == "measure":
+        return ("Mengukur luas" if str(a.get("mode")) == "area" else "Mengukur jarak") if is_id else ("Measure Area" if str(a.get("mode")) == "area" else "Measure Line")
+    if tname == "set_raster_style":
+        return f"Mengatur simbologi raster {lyr or 'layer aktif'}" if is_id else f"Raster Symbology: {lyr or 'active layer'}"
+    if tname == "manage_layer_style":
+        act = str(a.get("action") or "").lower()
+        return f"Layer Style ({act}) pada {lyr or 'layer aktif'}" if is_id else f"Layer Style ({act}) on {lyr or 'active layer'}"
+    if tname == "run_pyqgis":
+        purpose = _short_name(a.get("purpose"), 80)
+        return f"Python Console: {purpose}" if purpose else "Menjalankan kode PyQGIS" if is_id else "Python Console: running PyQGIS code"
     if tname == "get_user_context":
         return "Membaca layer aktif, seleksi & tampilan peta" if is_id else "Reading active layer, selection and map view"
     if tname == "set_map_view":

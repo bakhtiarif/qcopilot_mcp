@@ -845,7 +845,7 @@ def _set_project_crs(args: dict[str, Any]) -> dict[str, Any]:
 _LAYER_PARAM = {"type": "string", "description": "Layer name or ID. Omit to use the active layer in the Layers panel."}
 _COMMIT_PARAM = {"type": "boolean", "description": (
     "false (default): keep the changes in the edit buffer (Toggle Editing stays ON) so the user can review and undo them. "
-    "true: Save Layer Edits immediately (written to the data source; the panel's Undo cannot reverse saved data edits).")}
+    "true: Save Layer Edits immediately (written to the data source and cannot be undone).")}
 _TARGET_PARAMS = {
     "fids": {"type": "array", "items": {"type": "integer"}, "description": "Target feature IDs."},
     "where": {"type": "string", "description": "Target features matching this QGIS expression, e.g. \"status\" = 'draft'."},

@@ -11,6 +11,7 @@ from .editing_tools import register_editing_tools
 from .geoqc_tools import register_geoqc_tools
 from .open_geodata_tools import register_open_geodata_tools
 from .processing_tools import register_processing_tools
+from .qgis_desktop_tools import register_qgis_desktop_tools
 from .project_tools import register_project_tools
 from .spatial_macro_tools import register_spatial_macro_tools
 from .workspace_folder_tools import register_workspace_folder_tools
@@ -21,6 +22,7 @@ def build_default_registry(settings: SettingsStore | None = None) -> ToolRegistr
     reg = ToolRegistry()
     register_project_tools(reg)
     register_editing_tools(reg, store)
+    register_qgis_desktop_tools(reg, store)
     register_processing_tools(reg)
     register_spatial_macro_tools(reg, store)
     register_geoqc_tools(reg, store)

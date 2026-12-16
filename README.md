@@ -6,7 +6,7 @@ It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel a
 
 ## What agents can do
 - **Project and layers**: read project context, layer info, features, and field statistics; add data; manage the layer tree; zoom; select; evaluate expressions.
-- **Work like a QGIS user**: see what you see (`get_user_context`: active layer, selected features, Map Canvas view, pending edits); navigate the Map Canvas (pan, scale, rotation, Zoom Full / Last / Next / to Selection); edit features (add / update / delete, Toggle Editing, Save Layer Edits, Rollback Edits); Field Calculator; add / delete / rename fields; Layer Properties (rename, Set Layer CRS, opacity, Provider Feature Filter, scale-dependent visibility, joins); and New / Open / Save / Save As project and Project CRS. Edits stay in the edit buffer, visible in the Attribute Table and undoable with Ctrl+Z, until they are saved.
+- **Work like a QGIS user**: see what you see (`get_user_context`: active layer, selected features, Map Canvas view, pending edits); navigate the Map Canvas (pan, scale, rotation, Zoom Full / Last / Next / to Selection); edit features (add / update / delete, Toggle Editing, Save Layer Edits, Rollback Edits); Field Calculator; add / delete / rename fields; Layer Properties (rename, Set Layer CRS, opacity, Provider Feature Filter, scale-dependent visibility, joins); and New / Open / Save / Save As project and Project CRS; Identify Features and Measure Line / Area; raster symbology (pseudocolor, gray, RGB, hillshade); Load / Save / Copy Style (QML, SLD); Set Active Layer and Duplicate Layer. Anything else runs through `run_pyqgis` (Python Console) with your approval. Edits stay in the edit buffer, visible in the Attribute Table and undoable with Ctrl+Z, until they are saved.
 - **Processing**: run any QGIS Processing algorithm, plus smart macros (`prepare_clean_layer`, `spatial_aggregate_smart`, `plan_spatial_workflow`).
 - **Quality control**: GeoQC topology audits and safe geometry repair (overlaps, gaps, slivers, dangles, self-intersections, datum checks).
 - **Cartography and output**: ColorBrewer themes, labels, `render_map` (returns a PNG to the agent), print layouts, PDF/image export, and GeoPackage + SLD + ISO 19157-1 lineage bundles.
@@ -19,16 +19,16 @@ It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel a
 4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code or Codex, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
 
 ### The Q-Copilot MCP panel
-- **MCP server switch.** ON means agents can reach QGIS, and the panel shows the URL and the number of tool calls. OFF stops the server immediately. The choice is remembered for the next QGIS start.
-- **AI agents.** Each agent shows one status:
+- **MCP server switch.** ON means agents can reach QGIS, and the panel shows the URL and the number of tool calls since QGIS started. OFF stops the server immediately. The choice is remembered for the next QGIS start.
+- **AI agents.** A line names the agents connected right now. Pick an agent in the dropdown to see its status and, when needed, a **Connect** or **Reconnect** button. Each agent shows one status:
   - green *Active now* or *Connected*: the agent is talking to QGIS;
   - amber *Set up, waiting for the agent*: configured, so reload the agent;
   - grey *Not set up yet* or *Not installed*.
 
-  Other MCP clients, such as MCP Inspector, appear by name.
-- **Agents may.** *Read only* (Ask), *Change with my approval* (Careful, the default, with an approval dialog in QGIS for each change), or *Change without asking* (Autopilot).
+  Other MCP clients, such as MCP Inspector, are added to the dropdown by name.
+- **Permission.** *Read only* (Ask), *Change with my approval* (Careful, the default, with an approval dialog in QGIS for each change), or *Change without asking* (Autopilot).
 - **Activity.** A live log of agents connecting and every tool that runs.
-- **Buttons.** Connected Folders, Data Connections, Undo Last Agent Change, Server Settings (port and manual setup for other agents), and About.
+- **Buttons.** Connected Folders, Data Connections, Server Settings (port and manual setup for other agents), and About. About lists every tool agents can use, grouped like the QGIS menus.
 
 If you install the agent after the plugin, open the panel and click **Connect**. If you change the port in Settings, click **Reconnect**.
 
@@ -47,7 +47,7 @@ Other servers and settings in those files are kept, a `.bak` copy is written fir
 
 ## How it works and what it protects
 - **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header are rejected, so web pages in your browser cannot drive QGIS. Programs running on your own computer can connect, so switch the server OFF in the panel when you don't need it.
-- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. *Autopilot* runs changes without asking. A project checkpoint is captured automatically before changes, and the panel's **Undo** button rolls it back. Feature edits are kept unsaved in the layer's edit buffer unless you or the agent saves them; once layer edits are saved to a file or database, the panel's Undo (a project checkpoint) cannot reverse them. Project files are opened and saved only inside Connected Folders, and opening or creating a project never discards unsaved work unless you agree.
+- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. *Autopilot* runs changes without asking. `run_pyqgis` (Python Console) always asks, even in Autopilot, shows the code, and is never approved for a whole session. Feature edits are kept unsaved in the layer's edit buffer, where Ctrl+Z works, unless you or the agent saves them; saved edits cannot be undone. Project files are opened and saved only inside Connected Folders, and opening or creating a project never discards unsaved work unless you agree.
 - **Same guard rails as Q-Copilot.** The spatial pre-flight harness (CRS, geodesic, and MAUP checks) runs on every call, secrets are scrubbed from results, and `render_map` returns a real PNG image to the agent.
 - **QGIS-safe threading.** Requests arrive on background threads, but every QGIS operation runs on the main Qt thread, one call at a time.
 - **Proxies.** If an agent sits behind a corporate proxy, add `127.0.0.1,localhost` to `NO_PROXY`.

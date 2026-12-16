@@ -9,7 +9,7 @@ Codex CLI, ...) through a local Model Context Protocol server.
 UI surface (QGIS 3.28 - 4.99, Qt5 & Qt6):
 - Toolbar icon: shows / hides the Q-Copilot MCP dock (checked = dock visible)
 - Dock (under the Layers panel by default): server ON/OFF switch, connected agents, permission
-  mode, activity log, shortcuts to folders / data connections / undo / settings / about
+  mode, activity log, shortcuts to folders / data connections / settings / about
 - Plugins > Q-Copilot MCP: the same panel toggle, settings and about
 """
 
@@ -29,7 +29,6 @@ except ImportError:
 
 from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
 from .core.mcp_bridge import McpBridge
-from .core.mcp_checkpoints import McpCheckpoints
 from .core.mcp_server import McpHttpServer
 from .core.settings import SettingsStore
 from .tools import build_default_registry
@@ -54,7 +53,6 @@ class QCopilotMcpPlugin:
         self.plugin_dir = os.path.dirname(__file__)
         self.settings = SettingsStore()
         self.registry = build_default_registry(self.settings)
-        self.checkpoints = McpCheckpoints(iface)
 
         self.toolbar = None
         self.actions: list[QAction] = []
@@ -93,7 +91,6 @@ class QCopilotMcpPlugin:
         self.mcp_bridge = McpBridge(
             self.settings,
             self.registry,
-            checkpoint_cb=self.checkpoints.capture,
             parent_window_provider=self._main_window,
         )
 
@@ -143,7 +140,6 @@ class QCopilotMcpPlugin:
             self.toolbar.deleteLater()
             self.toolbar = None
         self.actions.clear()
-        self.checkpoints.cleanup()
 
     # ------------------------------------------------------------------ dock
     def _create_dock(self) -> None:
@@ -296,12 +292,5 @@ class QCopilotMcpPlugin:
     def open_connections(self) -> None:
         exec_dialog(BrowserConnectionsDialog(self.settings, self._main_window()))
 
-    def undo_last(self) -> None:
-        if self.checkpoints.count == 0:
-            self._on_activity("Nothing to undo: no agent changes in this QGIS session.")
-            return
-        ok, msg = self.checkpoints.restore_latest()
-        self._on_activity(msg if ok else f"⚠ {msg}")
-
     def open_about(self) -> None:
-        exec_dialog(AboutDialog(self._main_window()))
+        exec_dialog(AboutDialog(self.registry, self._main_window()))
