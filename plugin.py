@@ -28,6 +28,7 @@ try:
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 
+from .adapters import BUILTIN_ADAPTERS, kugi as kugi_adapter
 from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
 from .core.mcp_bridge import McpBridge
 from .core.mcp_server import McpHttpServer
@@ -63,11 +64,12 @@ class QCopilotMcpPlugin:
         self.iface = iface
         self.plugin_dir = os.path.dirname(__file__)
         self.settings = SettingsStore()
+        kugi_adapter.set_settings(self.settings)
         self.plugin_access = PluginAccessStore(self.settings)
         self.plugin_hub = PluginHub(
             self.plugin_access,
             plugins_provider=lambda: dict(qgis.utils.plugins),
-            adapters={},  # Task 7: swap in BUILTIN_ADAPTERS here
+            adapters=BUILTIN_ADAPTERS,
             version_of=_plugin_version,
             eligible=lambda pid: pid in {p.id for p in eligible_plugins()},
         )
