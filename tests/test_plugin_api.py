@@ -177,5 +177,30 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(bound.API_VERSION, "1.0")
 
 
+class FinalFixApiTests(unittest.TestCase):
+    def test_public_unregister_removes_only_pushed_tools(self):
+        reg = api.PluginToolRegistry()
+        pub = api.QCopilotMcpApi(reg, is_loaded=lambda p: True)
+        _reg(reg, plugin="kugi", name="from_hook", origin="hook")
+        _reg(reg, plugin="kugi", name="from_adapter", origin="adapter")
+        pub.register_tool(plugin="kugi", name="pushed", description="d", parameters=OBJ,
+                          handler=lambda a: {})
+        pub.unregister_plugin("kugi")
+        self.assertIsNone(reg.get("kugi.pushed"))
+        self.assertIsNotNone(reg.get("kugi.from_hook"))
+        self.assertIsNotNone(reg.get("kugi.from_adapter"))
+
+    def test_enum_keeps_bool_and_int_apart(self):
+        ints = {"type": "object", "properties": {"n": {"enum": [0, 1]}}}
+        self.assertEqual(api.validate_arguments(ints, {"n": 1}), [])
+        self.assertTrue(api.validate_arguments(ints, {"n": True}))
+        self.assertTrue(api.validate_arguments(ints, {"n": False}))
+        bools = {"type": "object", "properties": {"b": {"enum": [True]}}}
+        self.assertEqual(api.validate_arguments(bools, {"b": True}), [])
+        self.assertTrue(api.validate_arguments(bools, {"b": 1}))
+        mixed = {"type": "object", "properties": {"x": {"enum": [1.0, "a"]}}}
+        self.assertEqual(api.validate_arguments(mixed, {"x": 1}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,16 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _in_enum(value: Any, enum: list) -> bool:
+    """Membership that keeps True/1 and False/0 apart (Python treats them as equal)."""
+    for option in enum:
+        if isinstance(option, bool) != isinstance(value, bool):
+            continue
+        if option == value:
+            return True
+    return False
+
+
 _TYPE_CHECKS = {
     "string": lambda v: isinstance(v, str),
     "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
@@ -73,7 +83,7 @@ def validate_arguments(schema: dict, args: Any, path: str = "arguments") -> list
             errors.append(f"{path}: must be {article}")
             return errors
     enum = schema.get("enum")
-    if isinstance(enum, list) and args not in enum:
+    if isinstance(enum, list) and not _in_enum(args, enum):
         errors.append(f"{path}: must be one of {', '.join(str(e) for e in enum)}")
     if _is_number(args):
         minimum, maximum = schema.get("minimum"), schema.get("maximum")
@@ -171,7 +181,8 @@ class QCopilotMcpApi:
             handler=handler, danger=danger, dynamic_danger=dynamic_danger, origin="push")
 
     def unregister_plugin(self, plugin: str) -> None:
-        self._registry.unregister_plugin(plugin)
+        """Remove the tools this plugin pushed; hook and built-in adapter tools stay."""
+        self._registry.unregister_plugin(plugin, {"push"})
 
 
 class BoundPluginApi:
