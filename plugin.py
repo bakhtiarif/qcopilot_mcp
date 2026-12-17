@@ -19,6 +19,7 @@ import logging
 import os
 from typing import Any
 
+import qgis.utils
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 
@@ -30,6 +31,8 @@ except ImportError:
 from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
 from .core.mcp_bridge import McpBridge
 from .core.mcp_server import McpHttpServer
+from .core.plugin_access import PluginAccessStore, eligible_plugins
+from .core.plugin_hub import PluginHub
 from .core.settings import SettingsStore
 from .tools import build_default_registry
 from .ui.about_dialog import AboutDialog
@@ -43,6 +46,13 @@ _LOG = logging.getLogger("q_copilot_mcp")
 DOCK_HEIGHT_SHARE = 0.25  # default panel height: a quarter of the column it shares with Layers
 
 
+def _plugin_version(plugin_id: str) -> str:
+    try:
+        return str(qgis.utils.pluginMetadata(plugin_id, "version") or "")
+    except Exception:
+        return ""
+
+
 class QCopilotMcpPlugin:
     """Main QGIS plugin class instantiated by `classFactory(iface)` in `__init__.py`."""
 
@@ -53,7 +63,16 @@ class QCopilotMcpPlugin:
         self.iface = iface
         self.plugin_dir = os.path.dirname(__file__)
         self.settings = SettingsStore()
-        self.registry = build_default_registry(self.settings)
+        self.plugin_access = PluginAccessStore(self.settings)
+        self.plugin_hub = PluginHub(
+            self.plugin_access,
+            plugins_provider=lambda: dict(qgis.utils.plugins),
+            adapters={},  # Task 7: swap in BUILTIN_ADAPTERS here
+            version_of=_plugin_version,
+            eligible=lambda pid: pid in {p.id for p in eligible_plugins()},
+        )
+        self.api = self.plugin_hub.api  # public API other plugins use
+        self.registry = build_default_registry(self.settings, plugin_hub=self.plugin_hub)
 
         self.toolbar = None
         self.actions: list[QAction] = []
@@ -116,6 +135,8 @@ class QCopilotMcpPlugin:
         self._set_dock_visible(first_run or self.settings.get("dock_visible", "false") == "true")
 
     def unload(self) -> None:
+        if getattr(self, "plugin_hub", None) is not None:
+            self.plugin_hub.registry.clear()
         self._stop_mcp()
         if self.mcp_bridge is not None:
             try:
