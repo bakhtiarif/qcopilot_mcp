@@ -41,6 +41,7 @@ from .ui.connections_dialog import BrowserConnectionsDialog
 from .ui.folders_dialog import ConnectedFoldersDialog
 from .ui.mcp_dialog import McpServerDialog
 from .ui.mcp_panel import McpDockPanel
+from .ui.plugins_dialog import PluginAccessDialog
 from .ui.theme import make_vector_icon
 
 _LOG = logging.getLogger("q_copilot_mcp")
@@ -340,6 +341,11 @@ class QCopilotMcpPlugin:
 
     def open_connections(self) -> None:
         exec_dialog(BrowserConnectionsDialog(self.settings, self._main_window()))
+
+    def open_plugins(self) -> None:
+        exec_dialog(
+            PluginAccessDialog(self.plugin_access, self.plugin_hub, log=self._on_activity, parent=self._main_window())
+        )
 
     def open_about(self) -> None:
         exec_dialog(AboutDialog(self.registry, self._main_window()))

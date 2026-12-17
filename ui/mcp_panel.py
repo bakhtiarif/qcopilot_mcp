@@ -71,6 +71,8 @@ class PanelController(Protocol):
 
     def open_connections(self) -> None: ...
 
+    def open_plugins(self) -> None: ...
+
     def open_about(self) -> None: ...
 
 
@@ -257,6 +259,7 @@ class McpDockPanel(_BaseDock):
         for icon, tip, slot in (
             ("folder", "Connected Folders — choose which folders agents may read/write", self._ctl.open_folders),
             ("database", "QGIS Browser Data Connections — choose which databases/services agents may use", self._ctl.open_connections),
+            ("puzzle", "Plugins — choose which plugins agents may open or call", self._ctl.open_plugins),
             ("shield", "Server Settings — port and manual setup for other agents", self._ctl.open_settings),
             ("info", "About Q-Copilot MCP", self._ctl.open_about),
         ):

@@ -268,6 +268,18 @@ def make_vector_icon(kind: str, color_hex: str = "#14B8A6", size: int = 18) -> Q
         painter.drawLine(QPointF(s * 0.82, s * 0.26), QPointF(s * 0.82, s * 0.74))
         painter.drawArc(QRectF(s * 0.18, s * 0.40, s * 0.64, s * 0.20), 180 * 16, 180 * 16)
         painter.drawArc(QRectF(s * 0.18, s * 0.64, s * 0.64, s * 0.20), 180 * 16, 180 * 16)
+    elif k == "puzzle":
+        path = QPainterPath()
+        path.moveTo(s * 0.16, s * 0.30)
+        path.lineTo(s * 0.42, s * 0.30)
+        path.cubicTo(s * 0.34, s * 0.14, s * 0.62, s * 0.14, s * 0.54, s * 0.30)
+        path.lineTo(s * 0.80, s * 0.30)
+        path.lineTo(s * 0.80, s * 0.46)
+        path.cubicTo(s * 0.96, s * 0.38, s * 0.96, s * 0.66, s * 0.80, s * 0.58)
+        path.lineTo(s * 0.80, s * 0.84)
+        path.lineTo(s * 0.16, s * 0.84)
+        path.closeSubpath()
+        painter.drawPath(path)
     elif k == "send":
         path = QPainterPath()
         path.moveTo(s * 0.16, s * 0.50)
