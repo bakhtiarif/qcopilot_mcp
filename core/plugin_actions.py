@@ -67,7 +67,10 @@ def match_plugin_actions(entries: List[MenuEntry], plugin_names: Dict[str, str])
         pid = unique.get(clean_title(e.path[1]).casefold())
         if pid is None:
             continue
-        parts = [clean_title(p) for p in e.path] + [clean_title(e.text)]
+        text = clean_title(e.text)
+        if not text:
+            continue
+        parts = [clean_title(p) for p in e.path] + [text]
         result.append(PluginAction(
             id=f"{pid}:{'/'.join(parts)}",
             plugin=pid,
@@ -76,6 +79,10 @@ def match_plugin_actions(entries: List[MenuEntry], plugin_names: Dict[str, str])
             enabled=e.enabled,
             action=e.action,
         ))
+    counts: Dict[str, int] = {}
+    for a in result:
+        counts[a.id] = counts.get(a.id, 0) + 1
+    result = [a for a in result if counts[a.id] == 1]  # ambiguous ids: fail closed
     result.sort(key=lambda a: a.id)
     return result
 

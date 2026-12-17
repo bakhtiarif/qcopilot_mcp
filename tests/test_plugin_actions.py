@@ -96,6 +96,26 @@ class TestMatch(unittest.TestCase):
         self.assertIs(actions_mod.find_action(res, "kugi:Vector/KUGI/A"), res[0])
         self.assertIsNone(actions_mod.find_action(res, "nope"))
 
+    def test_duplicate_cleaned_text_dropped(self):
+        names = {"p": "P"}
+        res = actions_mod.match_plugin_actions(
+            [entry(("Vector", "P"), "Foo"), entry(("Vector", "P"), "&Foo"),
+             entry(("Vector", "P"), "Keep")], names)
+        self.assertEqual([a.id for a in res], ["p:Vector/P/Keep"])
+
+    def test_slash_collision_dropped(self):
+        names = {"p": "P"}
+        res = actions_mod.match_plugin_actions(
+            [entry(("Vector", "P", "Import"), "Export"),
+             entry(("Vector", "P"), "Import/Export")], names)
+        self.assertEqual(res, [])
+        self.assertIsNone(actions_mod.find_action(res, "p:Vector/P/Import/Export"))
+
+    def test_empty_text_dropped(self):
+        res = actions_mod.match_plugin_actions(
+            [entry(("Vector", "P"), "&"), entry(("Vector", "P"), "  ")], {"p": "P"})
+        self.assertEqual(res, [])
+
     def test_clean_title(self):
         self.assertEqual(actions_mod.clean_title("&Save && Close..."), "Save & Close")
         self.assertEqual(actions_mod.clean_title("  Reverse…  "), "Reverse")
