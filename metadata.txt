@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.6.0
+version=2.6.1
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,8 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.6.1
+    - Qt6 / QGIS 4 compatibility: the raster pseudocolor fallback resolves QgsColorRampShader Type.Interpolated at runtime, so the QGIS 4 enum checker no longer flags it
     2.6.0
     - Plugin tool registry: other QGIS plugins can offer tools to agents through a public API v1 (a qcopilot_mcp_tools hook, or api.register_tool), with name rules, argument validation and danger levels; four fixed MCP tools (list_plugin_tools, call_plugin_tool, list_plugin_actions, trigger_plugin_action) reach them without changing the tool list
     - New Plugins dialog in the panel: per plugin, choose Off, Open UI only, or Tools + Open UI; new plugins start Off and an Off plugin is invisible to agents
