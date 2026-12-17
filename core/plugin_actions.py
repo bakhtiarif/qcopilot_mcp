@@ -2,6 +2,7 @@
 """Attribute QGIS menu actions to plugins. Fails closed on any ambiguity."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -125,8 +126,8 @@ def collect_menu_entries(iface: Any) -> List[MenuEntry]:
             if menu is None:
                 continue
             _walk(menu, (menu.title(),), out, 0)
-        except Exception:  # noqa: BLE001 - one broken menu must not hide the others
-            continue
+        except Exception as exc:  # noqa: BLE001 - one broken menu must not hide the others
+            logging.getLogger("q_copilot_mcp").debug("Menu %s skipped: %s", name, exc)
     return out
 
 

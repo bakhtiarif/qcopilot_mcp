@@ -8,6 +8,7 @@ no access, may only open its UI, or may also call its registered tools.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable
 
 from qgis.PyQt.QtWidgets import (
@@ -55,8 +56,8 @@ class PluginAccessDialog(QDialog):
 
         try:
             hub.sync(force=True)
-        except Exception:  # a broken plugin must never block the dialog
-            pass
+        except Exception as exc:  # a broken plugin must never block the dialog
+            logging.getLogger("q_copilot_mcp").debug("Plugin sync failed: %s", exc)
 
         root = QVBoxLayout(self)
         intro = QLabel(
