@@ -228,11 +228,12 @@ class McpBridge(QObject):
 
         with self._state_lock:
             approved = self._approved.setdefault(session_id, set())
-        if needs_user_approval(danger, mode, name, spec.always_confirm, approved):
+        key = spec.approval_name(args)
+        if needs_user_approval(danger, mode, key, spec.always_confirm, approved):
             decision = self._ask_approval(name, args, danger, allow_session=not spec.always_confirm)
             if decision == "allow_session":
                 with self._state_lock:
-                    approved.add(name)
+                    approved.add(key)
             elif decision != "allow_once":
                 self._log(f"User denied {name}", "warning")
                 return tool_error(

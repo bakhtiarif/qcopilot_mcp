@@ -132,6 +132,18 @@ class ToolSpec:
     danger: str = "read"  # read | write | destructive
     dynamic_danger: Callable[[dict[str, Any]], str] | None = None
     always_confirm: bool = False
+    approval_key: Callable[[dict[str, Any]], str] | None = None
+
+    def approval_name(self, args: dict[str, Any]) -> str:
+        """Key under which "Allow for this session" is remembered for this call."""
+        if self.approval_key is not None:
+            try:
+                key = self.approval_key(args or {})
+                if isinstance(key, str) and key:
+                    return key
+            except Exception:
+                pass
+        return self.name
 
     def effective_danger(self, args: dict[str, Any]) -> str:
         if self.dynamic_danger is not None:

@@ -376,6 +376,13 @@ def humanize_tool_call(tool_name: str, args: dict[str, Any] | None = None, lang:
         params = a.get("parameters") if isinstance(a.get("parameters"), dict) else {}
         return _humanize_processing_alg(str(a.get("algorithm") or ""), params, str(a.get("output_name") or ""), is_id)
 
+    if tname == "call_plugin_tool":
+        tool = _short_name(a.get("tool"), 60)
+        return f"Panggil tool plugin {tool}" if is_id else f"Call plugin tool {tool}"
+    if tname == "trigger_plugin_action":
+        path = str(a.get("id") or "").partition(":")[2].strip()[:80]
+        return f"Buka menu plugin {path}" if is_id else f"Open plugin menu {path}"
+
     if tname == "open_data_catalog":
         return "Membaca katalog data terbuka" if is_id else "Reading the open data catalog"
     if tname == "load_open_dataset":
