@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Attribute QGIS menu actions to plugins. Fails closed on any ambiguity."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+_TOP_MENU_GETTERS = (
+    "pluginMenu", "vectorMenu", "rasterMenu", "databaseMenu", "webMenu", "meshMenu",
+)
+_MAX_DEPTH = 8
+
+
+@dataclass
+class MenuEntry:
+    path: Tuple[str, ...]
+    text: str
+    tooltip: str
+    enabled: bool
+    action: Any
+
+
+@dataclass
+class PluginAction:
+    id: str
+    plugin: str
+    menu_path: str
+    tooltip: str
+    enabled: bool
+    action: Any
+
+
+def clean_title(text: str) -> str:
+    """Drop mnemonics (``&``; ``&&`` stays ``&``), whitespace and a trailing ellipsis."""
+    out = []
+    i = 0
+    text = text or ""
+    while i < len(text):
+        ch = text[i]
+        if ch == "&":
+            if text[i + 1:i + 2] == "&":
+                out.append("&")
+                i += 1
+        else:
+            out.append(ch)
+        i += 1
+    res = "".join(out).strip()
+    for suffix in ("…", "..."):
+        if res.endswith(suffix):
+            res = res[: -len(suffix)].rstrip()
+            break
+    return res
+
+
+def match_plugin_actions(entries: List[MenuEntry], plugin_names: Dict[str, str]) -> List[PluginAction]:
+    by_name: Dict[str, List[str]] = {}
+    for pid, name in plugin_names.items():
+        key = clean_title(str(name)).casefold()
+        if key:
+            by_name.setdefault(key, []).append(pid)
+    unique = {k: v[0] for k, v in by_name.items() if len(v) == 1}
+
+    result: List[PluginAction] = []
+    for e in entries:
+        if len(e.path) < 2:
+            continue
+        pid = unique.get(clean_title(e.path[1]).casefold())
+        if pid is None:
+            continue
+        parts = [clean_title(p) for p in e.path] + [clean_title(e.text)]
+        result.append(PluginAction(
+            id=f"{pid}:{'/'.join(parts)}",
+            plugin=pid,
+            menu_path=" > ".join(parts),
+            tooltip=e.tooltip,
+            enabled=e.enabled,
+            action=e.action,
+        ))
+    result.sort(key=lambda a: a.id)
+    return result
+
+
+def _walk(menu: Any, path: Tuple[str, ...], out: List[MenuEntry], depth: int) -> None:
+    if depth > _MAX_DEPTH:
+        return
+    for action in menu.actions():
+        if action.isSeparator():
+            continue
+        sub = action.menu()
+        if sub is not None:
+            _walk(sub, path + (sub.title(),), out, depth + 1)
+            continue
+        out.append(MenuEntry(path, action.text(), action.toolTip(), bool(action.isEnabled()), action))
+
+
+def collect_menu_entries(iface: Any) -> List[MenuEntry]:
+    """Walk the top-level QGIS menus. Only calls methods on the given objects."""
+    out: List[MenuEntry] = []
+    for name in _TOP_MENU_GETTERS:
+        getter = getattr(iface, name, None)
+        if getter is None:
+            continue
+        try:
+            menu = getter()
+            if menu is None:
+                continue
+            _walk(menu, (menu.title(),), out, 0)
+        except Exception:  # noqa: BLE001 - one broken menu must not hide the others
+            continue
+    return out
+
+
+def find_action(entries_for_plugins: List[PluginAction], action_id: str) -> Optional[PluginAction]:
+    for a in entries_for_plugins:
+        if a.id == action_id:
+            return a
+    return None
