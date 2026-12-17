@@ -161,17 +161,31 @@ class MyPlugin:
 ```
 
 ### Register tools by pushing (optional)
-A plugin that prefers to register itself in `initGui` can do so, and must clean up in `unload`:
+A plugin can also register itself in `initGui` and clean up in `unload`. A push is lost when Q-Copilot MCP loads after your plugin, or when Q-Copilot MCP is reloaded or updated, and your plugin is not told about it. Prefer the hook above, which is called again whenever plugins change.
 
 ```python
 import qgis.utils
 
-mcp = qgis.utils.plugins.get("q_copilot_mcp")
-if mcp is not None and hasattr(mcp, "api"):
-    mcp.api.register_tool(plugin="my_plugin", name="validate_layer", ...)
 
-# in unload():
-    mcp.api.unregister_plugin("my_plugin")
+class MyPlugin:
+    def initGui(self):
+        mcp = qgis.utils.plugins.get("q_copilot_mcp")
+        if mcp is not None and hasattr(mcp, "api"):
+            mcp.api.register_tool(
+                plugin="my_plugin",
+                name="validate_layer",
+                description="Validate a layer against the schema.",
+                parameters={"type": "object", "properties": {"layer": {"type": "string"}}},
+                handler=self._mcp_validate_layer,
+            )
+
+    def unload(self):
+        mcp = qgis.utils.plugins.get("q_copilot_mcp")
+        if mcp is not None and hasattr(mcp, "api"):
+            mcp.api.unregister_plugin("my_plugin")
+
+    def _mcp_validate_layer(self, args):
+        return {"layer": args.get("layer"), "valid": True}
 ```
 
 If your plugin provides tools itself (hook or push), the built-in adapter for that plugin is not used. A plugin that has the hook never falls back to the adapter.
@@ -182,14 +196,14 @@ If your plugin provides tools itself (hook or push), the built-in adapter for th
 | `plugin` | Push mode only: your plugin's key in `qgis.utils.plugins` (its folder name), and the plugin must be loaded. Filled in for you in the hook. |
 | `name` | Must match `^[a-z][a-z0-9_]{1,47}$`. Agents see `<plugin>.<name>`, for example `kugi.validate_layer`. |
 | `description` | Required, 1-1024 characters. Control characters are removed. |
-| `parameters` | JSON Schema of type `object`. It is filtered to a safe subset of keys. Arguments from the agent are validated against it (`required`, `type`, `enum`, `minimum`/`maximum`, `items`) before your handler runs; a mismatch returns `BAD_ARGUMENT` with the field path. |
+| `parameters` | JSON Schema of type `object`. It is filtered to a safe subset of keys. Arguments from the agent are validated against it (`required`, `type`, `enum`, `minimum`/`maximum`, `items`) before your handler runs; a mismatch returns `BAD_ARGUMENT` with the field path. Only this subset of JSON Schema is checked (no `pattern`, `minLength`, `additionalProperties`, `oneOf` and so on), so your handler must still validate its input. |
 | `handler` | Callable `(dict) -> dict`, always run on the QGIS main thread. A non-dict result is wrapped as `{"result": ...}`. An exception becomes `PLUGIN_TOOL_ERROR`; Q-Copilot MCP keeps running. |
 | `danger` | `read`, `write` or `destructive`. Default `read`. |
 | `dynamic_danger` | Optional callable `(dict) -> str` that picks the danger level from the call arguments (for example `destructive` when `overwrite=true`). If it raises or returns anything else, `danger` is used. |
 
 - Registering the same name again replaces the old tool, which is what a plugin reload does.
 - Invalid arguments to `register_tool` raise `ValueError`. In a hook, a failing hook only drops that plugin's tools; other plugins are not affected.
-- `api.unregister_plugin(plugin)` removes every tool of that plugin.
+- `api.unregister_plugin(plugin)` removes the tools that plugin pushed. Tools from its hook or a built-in adapter stay.
 
 ### Per-plugin access (the Plugins dialog)
 The user decides, per plugin, in the **Plugins** dialog of the Q-Copilot MCP panel. New plugins always start as **Off**. Q-Copilot MCP itself, `q_copilot`, `plugin_reloader` and the plugins bundled with QGIS are never listed.
@@ -202,7 +216,7 @@ The user decides, per plugin, in the **Plugins** dialog of the Q-Copilot MCP pan
 
 The level is checked on every call, so a change in the dialog applies immediately. Agents reach plugin tools through four fixed MCP tools (`list_plugin_tools`, `call_plugin_tool`, `list_plugin_actions`, `trigger_plugin_action`), so the tool list does not change when plugins load.
 
-Registered tools still obey the **Permission** mode and approval dialogs like built-in tools: *Ask* blocks `write` and `destructive` plugin tools, *Careful* asks before each one, and "Allow for this session" is remembered per plugin tool, not for all plugin tools. `trigger_plugin_action` is different: it works in *Ask* mode too (opening a dialog changes nothing by itself), but it **always** asks for your approval, in every mode including *Autopilot*.
+Registered tools still obey the **Permission** mode and approval dialogs like built-in tools: *Ask* blocks `write` and `destructive` plugin tools, *Careful* asks before each one, and "Allow for this session" is remembered per plugin tool and danger level, not for all plugin tools: allowing a `write` call does not allow a `destructive` call of the same tool (for example `kugi.export` with `overwrite=true`). `trigger_plugin_action` is different: it works in *Ask* mode too (opening a dialog changes nothing by itself), but it **always** asks for your approval, in every mode including *Autopilot*.
 
 ## Building the ZIP / development
 - Tests: `tests/test_geoqc.py` runs with QGIS's Python (for example `python-qgis-ltr.bat tests\test_geoqc.py`). The `tests` folder is left out of the ZIP.

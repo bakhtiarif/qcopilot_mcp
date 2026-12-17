@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Callable
 
 from qgis.PyQt.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -69,6 +70,9 @@ class PluginAccessDialog(QDialog):
 
         self._table = QTableWidget(0, 3, self)
         self._table.setHorizontalHeaderLabels(["Plugin", "Agent access", "Tools"])
+        no_edit = qt_enum(QAbstractItemView, "EditTrigger.NoEditTriggers", "NoEditTriggers")
+        if no_edit is not None:
+            self._table.setEditTriggers(no_edit)
         hdr = self._table.horizontalHeader()
         if hdr is not None:
             stretch = qt_enum(QHeaderView, "ResizeMode.Stretch", "Stretch")
