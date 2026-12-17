@@ -31,7 +31,7 @@ _MODES = ("source", "constant", "empty")
 _REQUIRED = {
     "kugi_api": ("KugiApiError", "index_features", "fetch_categories",
                  "fetch_feature_types", "fetch_schema"),
-    "mapping": ("MappingState",),
+    "mapping": ("MappingState", "AUTO_FIELDS"),
     "builder": ("build_memory_layer", "write_outputs", "build_empty_layer"),
     "validator": ("validate", "summarize"),
 }
@@ -67,6 +67,22 @@ def existing_outputs(paths: list, exists: Callable[[str], bool] = os.path.exists
 
 def export_danger(args: dict) -> str:
     return "destructive" if args.get("overwrite") is True else "write"
+
+
+def field_action(field: str, spec: dict, locked: set, auto: set) -> tuple:
+    """Decide what to do with one requested KUGI field mapping.
+
+    Returns (action, issue): action is the mode to apply ("source", "constant", "empty") or
+    "ignore"; issue is a message for mapping_issues ("" when nothing to report). Ignored fields
+    keep KUGI's default.
+    """
+    mode = spec.get("mode")
+    if field in locked:
+        return "ignore", (f"{field} is locked by KUGI and filled automatically; "
+                          f"the '{mode}' mapping was ignored.")
+    if mode == "empty" and field in auto:
+        return "ignore", f"{field} is auto-filled by KUGI; request ignored."
+    return mode, ""
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -350,15 +366,16 @@ class _KugiTools:
 
         state.compute_fill_counts(layer)
         state.auto_match()
+        locked = {f for f in state.mapping if state.is_locked(f)}
+        auto = set(self.mapping.AUTO_FIELDS)
         ignored = []
         for field, spec in mapping_arg.items():
-            mode = spec["mode"]
-            if mode == "source":
-                if state.is_locked(field):
-                    ignored.append(field)  # KUGI's assign() silently ignores locked fields
-                else:
-                    state.assign(field, spec["source"])
-            elif mode == "constant":
+            action, issue = field_action(field, spec, locked, auto)
+            if action == "ignore":
+                ignored.append({"level": "warning", "target": field, "message": issue})
+            elif action == "source":
+                state.assign(field, spec["source"])
+            elif action == "constant":
                 state.set_constant(field, spec["constant"])
             else:
                 state.clear(field)
@@ -367,11 +384,7 @@ class _KugiTools:
 
         mapping_issues = [{"level": i.level, "target": i.target, "message": i.message}
                           for i in state.validate()]
-        for field in ignored:
-            mapping_issues.append({
-                "level": "warning", "target": field,
-                "message": f"{field} is locked by KUGI and filled automatically; "
-                           "the source mapping was ignored."})
+        mapping_issues.extend(ignored)
 
         if args.get("dry_run") is True:
             return {

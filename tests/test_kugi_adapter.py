@@ -40,6 +40,25 @@ class KugiAdapterPureTests(unittest.TestCase):
         self.assertEqual(kugi.export_danger({"overwrite": "true"}), "write")
         self.assertEqual(kugi.export_danger({}), "write")
 
+    LOCKED = {"FCODE", "OBJECTID"}
+    AUTO = {"FCODE", "OBJECTID", "SRS_ID"}
+
+    def test_field_action_constant_on_locked_is_ignored(self):
+        action, issue = kugi.field_action("OBJECTID", {"mode": "constant", "constant": "1"},
+                                          self.LOCKED, self.AUTO)
+        self.assertEqual(action, "ignore")
+        self.assertIn("OBJECTID", issue)
+
+    def test_field_action_empty_on_auto_is_ignored(self):
+        action, issue = kugi.field_action("SRS_ID", {"mode": "empty"}, self.LOCKED, self.AUTO)
+        self.assertEqual(action, "ignore")
+        self.assertIn("auto-filled by KUGI", issue)
+
+    def test_field_action_constant_on_normal_field_applies(self):
+        action, issue = kugi.field_action("NAMOBJ", {"mode": "constant", "constant": "x"},
+                                          self.LOCKED, self.AUTO)
+        self.assertEqual((action, issue), ("constant", ""))
+
     def test_register_fails_cleanly_without_package(self):
         api = FakeApi()
         with self.assertRaises(ImportError):
