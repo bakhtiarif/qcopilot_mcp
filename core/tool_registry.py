@@ -133,6 +133,19 @@ class ToolSpec:
     dynamic_danger: Callable[[dict[str, Any]], str] | None = None
     always_confirm: bool = False
     approval_key: Callable[[dict[str, Any]], str] | None = None
+    precheck: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+
+    def run_precheck(self, args: dict[str, Any]) -> dict[str, Any] | None:
+        """Error dict to return BEFORE any approval dialog, or None to go on (fails closed)."""
+        if self.precheck is None:
+            return None
+        try:
+            res = self.precheck(args or {})
+        except Exception:
+            return tool_error("Tool precheck failed.", code="PRECHECK_FAILED")
+        if isinstance(res, dict) and "_error" in res:
+            return res
+        return None
 
     def approval_name(self, args: dict[str, Any]) -> str:
         """Key under which "Allow for this session" is remembered for this call."""

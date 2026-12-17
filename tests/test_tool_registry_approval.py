@@ -33,6 +33,27 @@ class ApprovalNameTests(unittest.TestCase):
         self.assertEqual(_spec(approval_key=lambda a: "").approval_name({}), "call_plugin_tool")
 
 
+class PrecheckTests(unittest.TestCase):
+    def test_no_precheck_returns_none(self):
+        self.assertIsNone(_spec().run_precheck({}))
+
+    def test_error_dict_is_returned(self):
+        err = reg.tool_error("nope", code="X")
+        self.assertEqual(_spec(precheck=lambda a: err).run_precheck({}), err)
+
+    def test_none_or_non_error_dict_returns_none(self):
+        self.assertIsNone(_spec(precheck=lambda a: None).run_precheck({}))
+        self.assertIsNone(_spec(precheck=lambda a: {"ok": True}).run_precheck({}))
+
+    def test_raising_precheck_fails_closed_without_message(self):
+        def boom(a):
+            raise RuntimeError("secret-detail")
+
+        res = _spec(precheck=boom).run_precheck({})
+        self.assertEqual(res["code"], "PRECHECK_FAILED")
+        self.assertNotIn("secret-detail", str(res))
+
+
 class HumanizeTests(unittest.TestCase):
     def test_humanize_plugin_tools(self):
         self.assertIn("kugi.export", guard.humanize_tool_call("call_plugin_tool", {"tool": "kugi.export"}, lang="en"))

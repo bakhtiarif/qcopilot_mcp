@@ -209,6 +209,10 @@ class McpBridge(QObject):
                 suggestion="Ask the user to change Permission in the Q-Copilot MCP panel to Careful or Autopilot.",
             )
 
+        err = spec.run_precheck(args)
+        if err is not None:
+            return err
+
         if name == "load_open_dataset":  # area (layer / map view) and output folder need QGIS objects: resolve here
             from ..tools.open_datasets import resolve_open_dataset_on_main
 

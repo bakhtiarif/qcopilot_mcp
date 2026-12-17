@@ -56,11 +56,21 @@ def register_plugin_bridge_tools(registry: ToolRegistry, hub: PluginHub) -> None
             "hidden_plugins": hidden,
         }
 
-    def _trigger_action(args: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_action(args: dict[str, Any]) -> Any:
         actions, _hidden = _visible_actions(access)
         found = find_action(actions, str(args.get("id") or ""))
-        if found is None or not found.enabled:
-            return tool_error("Unknown plugin action.", code="UNKNOWN_ACTION", suggestion=_UNKNOWN_ACTION_SUGGESTION)
+        return found if found is not None and found.enabled else None
+
+    def _unknown_action() -> dict[str, Any]:
+        return tool_error("Unknown plugin action.", code="UNKNOWN_ACTION", suggestion=_UNKNOWN_ACTION_SUGGESTION)
+
+    def _precheck_action(args: dict[str, Any]) -> dict[str, Any] | None:
+        return None if _resolve_action(args) is not None else _unknown_action()
+
+    def _trigger_action(args: dict[str, Any]) -> dict[str, Any]:
+        found = _resolve_action(args)  # again: the plugin may be gone since approval
+        if found is None:
+            return _unknown_action()
         from qgis.PyQt.QtCore import QTimer
 
         QTimer.singleShot(0, found.action.trigger)
@@ -113,6 +123,7 @@ def register_plugin_bridge_tools(registry: ToolRegistry, hub: PluginHub) -> None
         category="plugins",
         danger="read",
         always_confirm=True,
+        precheck=_precheck_action,
         description=("Open a plugin menu entry or dialog (id from list_plugin_actions) for the user. Q-Copilot cannot "
                      "see or fill it; the user continues there. Always asks the user for approval."),
         parameters={"type": "object", "properties": {
