@@ -147,16 +147,19 @@ class ToolSpec:
             return res
         return None
 
-    def approval_name(self, args: dict[str, Any]) -> str:
-        """Key under which "Allow for this session" is remembered for this call."""
-        if self.approval_key is not None:
-            try:
-                key = self.approval_key(args or {})
-                if isinstance(key, str) and key:
-                    return key
-            except Exception:
-                pass
-        return self.name
+    def approval_name(self, args: dict[str, Any]) -> str | None:
+        """Key under which "Allow for this session" is remembered for this call.
+
+        None when a custom ``approval_key`` raises or returns no usable key: the call then
+        fails closed (it can never be session-approved, so the user is asked every time).
+        """
+        if self.approval_key is None:
+            return self.name
+        try:
+            key = self.approval_key(args or {})
+        except Exception:
+            return None
+        return key if isinstance(key, str) and key else None
 
     def effective_danger(self, args: dict[str, Any]) -> str:
         if self.dynamic_danger is not None:

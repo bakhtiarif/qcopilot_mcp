@@ -8,7 +8,7 @@ This module needs no QGIS: everything environment-specific is injected.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 from .plugin_access import PluginAccessStore
 from .plugin_api import (
@@ -25,6 +25,20 @@ UNKNOWN_SUGGESTION = (
     "Call list_plugin_tools; if the plugin is hidden, ask the user to enable it "
     "with the Plugins button in the Q-Copilot MCP panel."
 )
+
+
+def unknown_tool_error() -> dict:
+    """The one error for a hidden, Off or non-existent plugin tool."""
+    return tool_error("Unknown plugin tool.", "UNKNOWN_TOOL", UNKNOWN_SUGGESTION)
+
+
+def plugin_call_approval_key(full_name: Any, danger: str) -> str:
+    """Session-approval key of call_plugin_tool: per tool AND danger level.
+
+    "Allow for this session" on a write call must not also approve a destructive call of
+    the same tool. Built only from what the agent passed and the computed danger.
+    """
+    return f"call_plugin_tool:{full_name}:{danger}"
 
 
 class PluginHub:
@@ -158,19 +172,43 @@ class PluginHub:
             return "read"
         return spec.effective_danger(arguments if isinstance(arguments, dict) else {})
 
-    def call(self, full_name: str, arguments: Any) -> dict:
+    def _checked(self, full_name: Any, arguments: Any) -> tuple:
+        """(spec, args, None) when the call may go on, else (None, None, error dict)."""
         self.sync()
         spec = self._visible(full_name)
         if spec is None:
-            return tool_error("Unknown plugin tool.", "UNKNOWN_TOOL", UNKNOWN_SUGGESTION)
+            return None, None, unknown_tool_error()
         args = {} if arguments is None else arguments
-        try:
-            errors = validate_arguments(spec.parameters, args)
-        except RecursionError:
-            errors = ["arguments: nested too deeply"]
+        if not isinstance(args, dict):
+            errors = ["arguments: must be an object"]
+        else:
+            try:
+                errors = validate_arguments(spec.parameters, args)
+            except RecursionError:
+                errors = ["arguments: nested too deeply"]
         if errors:
-            return tool_error("Invalid arguments: " + "; ".join(errors), "BAD_ARGUMENT",
-                              "Fix the listed fields and call again.", errors=errors)
+            return None, None, tool_error("Invalid arguments: " + "; ".join(errors), "BAD_ARGUMENT",
+                                          "Fix the listed fields and call again.", errors=errors)
+        return spec, args, None
+
+    def check(self, full_name: Any, arguments: Any) -> Optional[dict]:
+        """Error dict for a call that must not reach the approval dialog, or None to go on."""
+        return self._checked(full_name, arguments)[2]
+
+    def reset(self) -> None:
+        """Forget every plugin tool and discovery state (on unload)."""
+        self.registry.clear()
+        self._seen = {}
+        self._signature = None
+        self.status = {}
+
+    def approval_key(self, full_name: Any, arguments: Any) -> str:
+        return plugin_call_approval_key(full_name, self.danger_for(full_name, arguments))
+
+    def call(self, full_name: str, arguments: Any) -> dict:
+        spec, args, err = self._checked(full_name, arguments)
+        if err is not None:
+            return err
         try:
             result = spec.handler(args)
         except Exception as exc:

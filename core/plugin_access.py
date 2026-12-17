@@ -73,6 +73,8 @@ def _is_under(path: str, parent: str) -> bool:
 def is_eligible(plugin_id: str, plugin_dir: str, core_plugins_dir: str, self_id: str) -> bool:
     if plugin_id in ALWAYS_EXCLUDED or plugin_id == self_id:
         return False
+    if not plugin_dir:  # location unknown: cannot prove it is not a core plugin, fail closed
+        return False
     return not _is_under(plugin_dir, core_plugins_dir)
 
 
@@ -82,6 +84,20 @@ class PluginInfo:
     name: str
     version: str
     path: str
+
+
+def loaded_plugin_names() -> dict[str, str]:
+    """Id -> display name of EVERY loaded plugin, eligible or not (QGIS only)."""
+    import qgis.utils as qutils
+
+    out: dict[str, str] = {}
+    for pid in list(qutils.plugins):
+        try:
+            name = str(qutils.pluginMetadata(pid, "name") or pid)
+        except Exception:
+            name = pid
+        out[str(pid)] = name
+    return out
 
 
 def eligible_plugins() -> list[PluginInfo]:

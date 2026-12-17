@@ -260,5 +260,81 @@ class HubTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class FinalFixHubTests(unittest.TestCase):
+    SCHEMA = {"type": "object", "properties": {"overwrite": {"type": "boolean"}},
+              "required": ["overwrite"]}
+
+    def _env(self, level="tools", handler=None):
+        calls = []
+
+        def _handler(a):
+            calls.append(a)
+            return {"ok": True}
+
+        hook = reg_tool("export", parameters=self.SCHEMA, handler=handler or _handler,
+                        danger="write",
+                        dynamic_danger=lambda a: "destructive" if a.get("overwrite") is True else "write")
+        return Env({"p": make_plugin(hook)}, levels={"p": level}), calls
+
+    def test_approval_key_depends_on_danger(self):
+        env, _ = self._env()
+        write_key = env.hub.approval_key("p.export", {"overwrite": False})
+        destructive_key = env.hub.approval_key("p.export", {"overwrite": True})
+        self.assertEqual(write_key, "call_plugin_tool:p.export:write")
+        self.assertEqual(destructive_key, "call_plugin_tool:p.export:destructive")
+        self.assertNotEqual(write_key, destructive_key)
+
+    def test_hidden_tool_key_reveals_nothing(self):
+        env, _ = self._env(level="off")
+        self.assertEqual(env.hub.approval_key("p.export", {"overwrite": True}),
+                         env.hub.approval_key("p.export", {"overwrite": False}))
+        self.assertEqual(env.hub.approval_key("p.export", {"overwrite": True}),
+                         hub_mod.plugin_call_approval_key("p.export", "read"))
+
+    def test_check_hidden_identical_to_missing(self):
+        env, calls = self._env(level="off")
+        hidden = env.hub.check("p.export", {"overwrite": True})
+        missing = env.hub.check("nope.tool", {})
+        self.assertEqual(hidden, missing)
+        self.assertEqual(hidden["code"], "UNKNOWN_TOOL")
+        self.assertEqual(env.hub.danger_for("p.export", {"overwrite": True}), "read")
+        self.assertEqual(calls, [])
+
+    def test_check_bad_arguments_before_any_call(self):
+        env, calls = self._env()
+        self.assertEqual(env.hub.check("p.export", {})["code"], "BAD_ARGUMENT")
+        self.assertEqual(env.hub.check("p.export", {"overwrite": "yes"})["code"], "BAD_ARGUMENT")
+        self.assertIsNone(env.hub.check("p.export", {"overwrite": False}))
+        self.assertEqual(calls, [])
+
+    def test_non_dict_arguments_are_bad_argument(self):
+        env, calls = self._env()
+        for bad in ([], "", 0, "x", [1]):
+            self.assertEqual(env.hub.check("p.export", bad)["code"], "BAD_ARGUMENT", bad)
+            self.assertEqual(env.hub.call("p.export", bad)["code"], "BAD_ARGUMENT", bad)
+        self.assertEqual(calls, [])
+
+    def test_none_arguments_mean_empty_object(self):
+        env = Env({"p": make_plugin(reg_tool("t1"))}, levels={"p": "tools"})
+        self.assertIsNone(env.hub.check("p.t1", None))
+        self.assertEqual(env.hub.call("p.t1", None), {"ok": True})
+
+    def test_call_still_checks(self):
+        env, calls = self._env()
+        self.assertEqual(env.hub.call("p.export", {})["code"], "BAD_ARGUMENT")
+        self.assertEqual(env.hub.call("p.export", {"overwrite": True}), {"ok": True})
+        self.assertEqual(calls, [{"overwrite": True}])
+
+    def test_reset_clears_discovery_state(self):
+        env, _ = self._env()
+        env.hub.list_tools()
+        self.assertTrue(env.hub.registry.plugins())
+        env.hub.reset()
+        self.assertEqual(env.hub.registry.plugins(), set())
+        self.assertEqual(env.hub._seen, {})
+        self.assertIsNone(env.hub._signature)
+        self.assertEqual(env.hub.list_tools()["plugins"][0]["plugin"], "p")  # rediscovers
+
+
 if __name__ == "__main__":
     unittest.main()

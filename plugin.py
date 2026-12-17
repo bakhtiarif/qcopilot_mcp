@@ -139,7 +139,7 @@ class QCopilotMcpPlugin:
 
     def unload(self) -> None:
         if getattr(self, "plugin_hub", None) is not None:
-            self.plugin_hub.registry.clear()
+            self.plugin_hub.reset()  # tools, discovery signature and kept plugin references
         self._stop_mcp()
         if self.mcp_bridge is not None:
             try:

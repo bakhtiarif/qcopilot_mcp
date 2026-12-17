@@ -233,12 +233,14 @@ class McpBridge(QObject):
 
         with self._state_lock:
             approved = self._approved.setdefault(session_id, set())
-        key = spec.approval_name(args)
+        key = spec.approval_name(args)  # None: broken approval key, never session-approvable
         if needs_user_approval(danger, mode, key, spec.always_confirm, approved):
-            decision = self._ask_approval(name, args, danger, allow_session=not spec.always_confirm)
+            decision = self._ask_approval(name, args, danger,
+                                          allow_session=not spec.always_confirm and key is not None)
             if decision == "allow_session":
-                with self._state_lock:
-                    approved.add(key)
+                if key is not None:
+                    with self._state_lock:
+                        approved.add(key)
             elif decision != "allow_once":
                 self._log(f"User denied {name}", "warning")
                 return tool_error(
@@ -372,15 +374,16 @@ class McpBridge(QObject):
 def needs_user_approval(
     danger: str,
     mode: str,
-    tool_name: str,
+    tool_name: str | None,
     always_confirm: bool,
     session_approved: set[str] | frozenset[str],
 ) -> bool:
+    """`tool_name` None (no usable approval key) is never found in the session set."""
     if always_confirm:
-        return tool_name not in session_approved
+        return tool_name is None or tool_name not in session_approved
     if danger == "read" or mode == "autopilot":
         return False
-    return tool_name not in session_approved
+    return tool_name is None or tool_name not in session_approved
 
 
 def extract_images(value: Any, images_out: list[str], max_images: int = 3) -> Any:

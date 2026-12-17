@@ -23,15 +23,6 @@ class ApprovalNameTests(unittest.TestCase):
         spec = _spec(approval_key=lambda a: f"call_plugin_tool:{a.get('tool')}")
         self.assertEqual(spec.approval_name({"tool": "kugi.export"}), "call_plugin_tool:kugi.export")
 
-    def test_approval_name_raising_falls_back(self):
-        def boom(a):
-            raise RuntimeError("x")
-
-        self.assertEqual(_spec(approval_key=boom).approval_name({}), "call_plugin_tool")
-
-    def test_approval_name_empty_falls_back(self):
-        self.assertEqual(_spec(approval_key=lambda a: "").approval_name({}), "call_plugin_tool")
-
 
 class PrecheckTests(unittest.TestCase):
     def test_no_precheck_returns_none(self):
@@ -64,6 +55,18 @@ class HumanizeTests(unittest.TestCase):
     def test_humanize_plugin_tools_id(self):
         self.assertEqual(guard.humanize_tool_call("call_plugin_tool", {"tool": "a.b"}, lang="id"), "Panggil tool plugin a.b")
         self.assertEqual(guard.humanize_tool_call("trigger_plugin_action", {"id": "k:M/N"}, lang="id"), "Buka menu plugin M/N")
+
+
+class ApprovalNameFailClosedTests(unittest.TestCase):
+    def test_raising_key_is_not_session_approvable(self):
+        def boom(a):
+            raise RuntimeError("x")
+
+        self.assertIsNone(_spec(approval_key=boom).approval_name({}))
+
+    def test_empty_or_non_str_key_is_not_session_approvable(self):
+        self.assertIsNone(_spec(approval_key=lambda a: "").approval_name({}))
+        self.assertIsNone(_spec(approval_key=lambda a: 42).approval_name({}))
 
 
 if __name__ == "__main__":

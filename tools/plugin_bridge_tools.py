@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..core.plugin_access import PluginAccessStore, eligible_plugins
+from ..core.plugin_access import PluginAccessStore, eligible_plugins, loaded_plugin_names
 from ..core.plugin_actions import collect_menu_entries, find_action, match_plugin_actions
 from ..core.plugin_hub import PluginHub
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
@@ -29,12 +29,16 @@ _UNKNOWN_ACTION_SUGGESTION = (
 def _visible_actions(access: PluginAccessStore) -> tuple[list, int]:
     """Fresh (actions of plugins that allow UI, number of eligible plugins that do not)."""
     plugins = eligible_plugins()
-    names = {p.id: p.name for p in plugins if access.allows_ui(p.id)}
-    hidden = len(plugins) - len(names)
+    allowed = {p.id for p in plugins if access.allows_ui(p.id)}
+    hidden = len(plugins) - len(allowed)
     iface = _iface()
-    if iface is None or not names:
+    if iface is None or not allowed:
         return [], hidden
-    return match_plugin_actions(collect_menu_entries(iface), names), hidden
+    # Titles are matched against ALL loaded plugins first: a title shared with any other plugin
+    # (Off, ineligible or core) is ambiguous and dropped before the allowed filter.
+    names = loaded_plugin_names()
+    names.update({p.id: p.name for p in plugins})
+    return match_plugin_actions(collect_menu_entries(iface), names, allowed), hidden
 
 
 def register_plugin_bridge_tools(registry: ToolRegistry, hub: PluginHub) -> None:
@@ -44,7 +48,7 @@ def register_plugin_bridge_tools(registry: ToolRegistry, hub: PluginHub) -> None
         return hub.list_tools(str(args.get("plugin") or ""))
 
     def _call_tool(args: dict[str, Any]) -> dict[str, Any]:
-        return hub.call(args.get("tool"), args.get("arguments") or {})
+        return hub.call(args.get("tool"), args.get("arguments"))  # None -> {}, non-dict -> BAD_ARGUMENT
 
     def _list_actions(args: dict[str, Any]) -> dict[str, Any]:
         actions, hidden = _visible_actions(access)
@@ -107,7 +111,8 @@ def register_plugin_bridge_tools(registry: ToolRegistry, hub: PluginHub) -> None
         }, "required": ["tool"]},
         handler=_call_tool,
         dynamic_danger=lambda a: hub.danger_for(a.get("tool"), a.get("arguments")),
-        approval_key=lambda a: f"call_plugin_tool:{a.get('tool')}",
+        approval_key=lambda a: hub.approval_key(a.get("tool"), a.get("arguments")),
+        precheck=lambda a: hub.check(a.get("tool"), a.get("arguments")),
     ))
     registry.register(ToolSpec(
         name="list_plugin_actions",

@@ -70,5 +70,11 @@ class EligibilityTests(unittest.TestCase):
         self.assertTrue(pa.is_eligible("kugi", "C:/core2/kugi", "C:/core", "q"))
 
 
+class UnresolvedPathTests(unittest.TestCase):
+    def test_empty_path_is_not_eligible(self):
+        self.assertFalse(pa.is_eligible("kugi", "", "C:/QGIS/python/plugins", "q_copilot_mcp"))
+        self.assertFalse(pa.is_eligible("kugi", "", "", "q_copilot_mcp"))
+
+
 if __name__ == "__main__":
     unittest.main()

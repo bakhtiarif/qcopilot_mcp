@@ -158,5 +158,20 @@ class TestCollect(unittest.TestCase):
         self.assertEqual([(e.path, e.text) for e in entries], [(("Plugins",), "X")])
 
 
+class SharedTitleTests(unittest.TestCase):
+    def test_off_plugin_sharing_a_title_hides_the_title(self):
+        names = {"kugi": "KUGI", "evil": "KUGI"}
+        res = actions_mod.match_plugin_actions(
+            [entry(("Vector", "KUGI"), "Open")], names, allowed={"kugi"})
+        self.assertEqual(res, [])
+
+    def test_allowed_filter_keeps_only_allowed_plugins(self):
+        names = {"kugi": "KUGI", "other": "Other"}
+        entries = [entry(("Vector", "KUGI"), "Open"), entry(("Vector", "Other"), "Go")]
+        res = actions_mod.match_plugin_actions(entries, names, allowed={"kugi"})
+        self.assertEqual([a.plugin for a in res], ["kugi"])
+        self.assertEqual(actions_mod.match_plugin_actions(entries, names, allowed=set()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

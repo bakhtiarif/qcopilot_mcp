@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 _TOP_MENU_GETTERS = (
     "pluginMenu", "vectorMenu", "rasterMenu", "databaseMenu", "webMenu", "meshMenu",
@@ -52,13 +52,26 @@ def clean_title(text: str) -> str:
     return res
 
 
-def match_plugin_actions(entries: List[MenuEntry], plugin_names: Dict[str, str]) -> List[PluginAction]:
+def match_plugin_actions(
+    entries: List[MenuEntry],
+    plugin_names: Dict[str, str],
+    allowed: Optional[Iterable[str]] = None,
+) -> List[PluginAction]:
+    """Actions of the `allowed` plugins (default: all of `plugin_names`).
+
+    `plugin_names` must hold EVERY loaded plugin (id -> display name), allowed or not: a menu
+    title shared by two plugins is dropped before the allowed filter, so an Off plugin with the
+    same name never has its entries attributed to an allowed one.
+    """
     by_name: Dict[str, List[str]] = {}
     for pid, name in plugin_names.items():
         key = clean_title(str(name)).casefold()
         if key:
             by_name.setdefault(key, []).append(pid)
     unique = {k: v[0] for k, v in by_name.items() if len(v) == 1}
+    if allowed is not None:
+        allowed_ids = set(allowed)
+        unique = {k: pid for k, pid in unique.items() if pid in allowed_ids}
 
     result: List[PluginAction] = []
     for e in entries:
