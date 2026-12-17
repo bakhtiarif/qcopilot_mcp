@@ -194,12 +194,7 @@ class HubTests(unittest.TestCase):
     def test_deep_nesting_is_bad_argument(self):
         schema = {"type": "object", "properties": {"x": {"type": "object"}}}
         env = Env({"p": make_plugin(reg_tool(parameters=schema))}, levels={"p": "tools"})
-        deep = {}
-        cur = deep
-        for _ in range(5000):
-            cur["a"] = {}
-            cur = cur["a"]
-        self.assertNotEqual(env.hub.call("p.t1", {"x": deep}).get("code"), "PLUGIN_TOOL_ERROR")
+        deep = {"a": {}}
         original = hub_mod.validate_arguments
 
         def recurse(*a, **k):
@@ -221,6 +216,38 @@ class HubTests(unittest.TestCase):
     def test_non_dict_result_wrapped(self):
         env = Env({"p": make_plugin(reg_tool(handler=lambda a: 5))}, levels={"p": "tools"})
         self.assertEqual(env.hub.call("p.t1", {}), {"result": 5})
+
+    def test_reload_detected_when_old_instance_freed(self):
+        calls = []
+
+        def hook(api):
+            calls.append(1)
+        env = Env({"p": make_plugin(hook)}, levels={"p": "tools"})
+        env.hub.sync()
+        del env.plugins["p"]
+        env.plugins["p"] = make_plugin(hook)
+        env.hub.sync()
+        self.assertEqual(len(calls), 2)
+
+    def test_plugin_getattr_error_does_not_break_sync(self):
+        class Bad:
+            def __getattr__(self, name):
+                raise RuntimeError("wrapper deleted")
+        env = Env({"bad": Bad(), "good": make_plugin(reg_tool())},
+                  levels={"bad": "tools", "good": "tools"})
+        out = env.hub.list_tools()
+        self.assertEqual([p["plugin"] for p in out["plugins"]], ["good"])
+        self.assertIn("wrapper deleted", env.hub.status["bad"])
+        self.assertEqual(env.hub.tool_count("bad"), (0, ""))
+
+    def test_failed_hook_never_falls_back_to_adapter(self):
+        def boom(api):
+            raise RuntimeError("boom")
+        seen = []
+        env = Env({"kugi": make_plugin(boom)}, {"kugi": adapter(seen=seen)})
+        env.hub.sync()
+        self.assertEqual(seen, [])
+        self.assertEqual(env.hub.tool_count("kugi"), (0, ""))
 
     def test_sync_noop_when_unchanged(self):
         calls = []

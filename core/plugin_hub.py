@@ -42,6 +42,7 @@ class PluginHub:
         self._version_of = version_of
         self._eligible = eligible
         self._signature: Any = None
+        self._seen: dict = {}  # keeps old plugin objects alive so id() values cannot be reused
         self.status: dict = {}
         self.registry = PluginToolRegistry()
         self.api = QCopilotMcpApi(self.registry, is_loaded=lambda p: p in self._provider())
@@ -55,7 +56,8 @@ class PluginHub:
         signature = frozenset((k, id(v)) for k, v in current.items())
         if not force and signature == self._signature:
             return
-        self._signature = signature
+        self._signature = None  # stays unset if the rebuild is interrupted
+        self._seen = current
         loaded = {pid: obj for pid, obj in current.items() if self._eligible(pid)}
         reg = self.registry
 
@@ -65,11 +67,13 @@ class PluginHub:
             reg.unregister_plugin(pid, {"hook", "adapter"})
         self.status = {}
 
+        hooked = set()
         for pid, obj in loaded.items():
-            hook = getattr(obj, HOOK_NAME, None)
-            if not callable(hook):
-                continue
             try:
+                hook = getattr(obj, HOOK_NAME, None)
+                if not callable(hook):
+                    continue
+                hooked.add(pid)
                 hook(BoundPluginApi(reg, pid, "hook"))
             except Exception as exc:  # a plugin must never break Q-Copilot
                 reg.unregister_plugin(pid, {"hook"})
@@ -77,7 +81,7 @@ class PluginHub:
 
         for pid, module in self._adapters.items():
             obj = loaded.get(pid)
-            if obj is None:
+            if obj is None or pid in hooked:
                 continue
             if any(t.origin in ("hook", "push") for t in reg.tools_for(pid)):
                 continue
@@ -87,6 +91,7 @@ class PluginHub:
             except Exception as exc:
                 reg.unregister_plugin(pid, {"adapter"})
                 self.status[pid] = f"built-in adapter incompatible: {exc}"
+        self._signature = signature
 
     # ------------------------------------------------------------------ introspection
     def adapter_warning(self, plugin_id: str) -> str:
