@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 from typing import Any, Callable
 
 from ..core.tool_registry import tool_error
@@ -27,6 +28,8 @@ _SAMPLE_IDS_MAX = 20
 _ISSUES_PER_LEVEL_MAX = 50
 _LIST_MAX = 50
 _MODES = ("source", "constant", "empty")
+_CODE_RE = re.compile(r"[A-Z0-9]{2,32}")
+_WINDOWS_INVALID = frozenset('<>:"|?*')
 
 _REQUIRED = {
     "kugi_api": ("KugiApiError", "index_features", "fetch_categories",
@@ -67,6 +70,33 @@ def existing_outputs(paths: list, exists: Callable[[str], bool] = os.path.exists
 
 def export_danger(args: dict) -> str:
     return "destructive" if args.get("overwrite") is True else "write"
+
+
+def standardize_danger(args: dict) -> str:
+    """dry_run=true only proposes a mapping: nothing is added to the project."""
+    return "read" if args.get("dry_run") is True else "write"
+
+
+def normalize_code(code: Any) -> str:
+    """KUGI feature code in canonical form, or "" when it is not a plausible code.
+
+    KUGI puts the code unescaped into a URL and a cache key, so only [A-Z0-9]{2,32} passes
+    (real codes look like BA02020040).
+    """
+    text = str(code if code is not None else "").strip().upper()
+    return text if _CODE_RE.fullmatch(text) else ""
+
+
+def basename_problem(basename: str) -> str:
+    """Why `basename` is not a safe plain file name ("" when it is)."""
+    if (not basename or basename in (".", "..") or "/" in basename or "\\" in basename
+            or os.path.basename(basename) != basename):
+        return "basename must be a plain file name without folders or extension."
+    bad = sorted({ch for ch in basename if ch in _WINDOWS_INVALID or ord(ch) < 32})
+    if bad:
+        return ("basename must not contain " + " ".join(repr(ch) for ch in bad)
+                + " (not allowed in Windows file names).")
+    return ""
 
 
 def field_action(field: str, spec: dict, locked: set, auto: set) -> tuple:
@@ -174,6 +204,7 @@ def register(api: Any, package_name: str) -> None:
         },
         handler=tools.standardize_layer,
         danger="write",
+        dynamic_danger=standardize_danger,
     )
     api.register_tool(
         name="export",
@@ -243,8 +274,13 @@ class _KugiTools:
         return layer, None
 
     def _schema(self, code: Any):
+        clean = normalize_code(code)
+        if not clean:
+            return None, tool_error(
+                "code must be a KUGI feature code: 2-32 letters A-Z or digits, e.g. BA02020040.",
+                code="BAD_ARGUMENT", suggestion="Find valid codes with search_catalog.")
         try:
-            return self.api.fetch_schema(str(code).strip()), None
+            return self.api.fetch_schema(clean), None
         except self.api.KugiApiError as exc:
             return None, self._api_error(exc)
 
@@ -428,10 +464,9 @@ class _KugiTools:
         if err:
             return err
         basename = str(args["basename"]).strip()
-        if (not basename or basename in (".", "..") or "/" in basename or "\\" in basename
-                or os.path.basename(basename) != basename):
-            return tool_error("basename must be a plain file name without folders or extension.",
-                              code="BAD_ARGUMENT")
+        problem = basename_problem(basename)
+        if problem:
+            return tool_error(problem, code="BAD_ARGUMENT")
         from ..core.connected_folders import resolve_in_connected_folders
         folder, _cf, path_err = resolve_in_connected_folders(
             args["folder"], require_write=True, settings=_settings)
