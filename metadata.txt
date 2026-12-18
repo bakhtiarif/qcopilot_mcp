@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.9.1
+version=2.9.2
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,8 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.9.2
+    - Shared theme updated with Q-Copilot (style for wrapping follow-up options); no change in what the MCP tools do
     2.9.1
     - load_open_dataset and fetch_osm_overpass refuse a layer that is not in the project or an output_folder that is not a Read and Write Connected Folder before the approval dialog opens, instead of after the user allowed it
     2.9.0
