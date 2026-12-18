@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.6.1
+version=2.7.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,18 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.7.0
+    - Some calls are asked every time, in every mode including Autopilot: calls that would throw away unsaved work (your edits, a temporary layer, an unsaved project), open or write a file outside your Connected Folders, or let a Processing tool run Python code, start another program or send a file to a web address. The dialog shows the path, the code or what would be lost
+    - Careful mode: "Allow for this session" covers one tool and one action only. Deleting, overwriting and saving edits are asked every time, and Processing tools that run SQL or import into a database count as destructive
+    - Arguments are checked before a tool runs: an unknown argument name, value or type returns BAD_ARGUMENT and nothing is changed
+    - Exports keep your data: exporting to an existing GeoPackage adds a table and leaves the other tables alone, existing files and tables are replaced only with overwrite=true, KML and XLSX exports write real KML and XLSX files, and exporting to a GeoPackage connection works on QGIS 3.44
+    - Connected Folders: deleted files go to the Recycle Bin (Trash), a delete needs a path and never removes the connected folder itself, copy and move never overwrite unless asked, renaming or moving a loaded file keeps its layer in the project, and the text file writer only writes text files and keeps Windows line endings intact
+    - Projects and layers: opening or creating a project refuses to drop unsaved work, a broken project file no longer closes the current project, and removing a layer says how many features or edits would be lost and is refused when several layers share its name
+    - Layouts and styles are kept: a new print layout whose name is taken gets a number, for example "Map (2)". Style, label and raster changes touch only the settings that are asked for, and replacing classes or rule-based labels needs replace=true. Labels work for field names with spaces, and hillshade accepts azimuth 0 and altitude 0
+    - GeoQC: a PARTIAL verdict when no error was found but not everything could be checked, and no false overlaps along long straight edges in degree data. Repairs keep every feature (layers with more than 200,000 features are refused), never overwrite the source layer, leave a missing CRS empty, respect a threshold of 0, and split roads where they cross, with every split pinned for review
+    - SRGI2013: correct EPSG codes for Indonesia (geographic EPSG:9470, UTM EPSG:9476-9482 north and EPSG:9487-9494 south). Data outside Indonesia gets its local UTM zone without the Indonesian note
+    - All plugin messages are in English, and the panel, the approval dialog and the agent instructions say what Autopilot still asks about
+    - README: installing from the QGIS plugin repository, where your data is processed, and what the plugin protects
     2.6.1
     - Qt6 / QGIS 4 compatibility: the raster pseudocolor fallback resolves QgsColorRampShader Type.Interpolated at runtime, so the QGIS 4 enum checker no longer flags it
     2.6.0
