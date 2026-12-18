@@ -52,6 +52,32 @@ class BridgeTestCase(unittest.TestCase):
         return json.loads(self.bridge.call_tool(session, name, args)["content"][0]["text"])
 
 
+
+class SwitchedOffTests(BridgeTestCase):
+    def test_calls_after_off_are_refused(self):
+        self.bridge.set_accepting(False)
+        self.assertEqual(self.call("files", action="rename")["code"], "SERVER_OFF")
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+    def test_a_call_still_waiting_when_off_is_clicked_does_not_run(self):
+        def ask_then_switch_off(_name, _args, question):
+            self.asked.append(question)
+            self.bridge.set_accepting(False)
+            return "allow_once"
+        self.bridge._ask_approval = ask_then_switch_off
+        self.assertEqual(self.call("files", action="rename")["code"], "SERVER_OFF")
+        self.assertEqual(self.ran, [])
+
+    def test_on_again_works_and_session_approvals_are_forgotten(self):
+        self.answer = "allow_session"
+        self.call("files", action="rename")
+        self.bridge.set_accepting(False)
+        self.bridge.set_accepting(True)
+        self.assertEqual(self.call("files", action="rename"), {"status": "done"})
+        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(len(self.ran), 2)
+
+
 class FlowTests(BridgeTestCase):
     def test_wrong_arguments_are_refused_before_anybody_is_asked(self):
         for args in ({"action": "rename", "file": "a"}, {"action": "copy"}, {"path": "a"}):

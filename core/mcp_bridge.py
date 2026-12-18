@@ -109,6 +109,7 @@ class McpBridge(QObject):
         self._call_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._approved: dict[str, set[str]] = {}
+        self._accepting = True
         self._closed = False
         self._job_posted.connect(self._run_job, _queued_connection())
 
@@ -162,11 +163,28 @@ class McpBridge(QObject):
     def list_tools(self) -> list[dict[str, Any]]:
         return [dict(t) for t in self._tools]
 
+    def set_accepting(self, on: bool) -> None:
+        """The server was switched ON or OFF (main thread). OFF refuses calls that still wait for QGIS
+        and forgets every "Allow for this session"."""
+        with self._state_lock:
+            self._accepting = bool(on)
+            if not on:
+                self._approved.clear()
+
+    def _switched_off(self, name: str) -> dict[str, Any] | None:
+        if self._accepting:
+            return None
+        return tool_error(f"Q-Copilot MCP was switched OFF in QGIS, so `{name}` did not run.", code="SERVER_OFF",
+                          suggestion="Ask the user to switch the server ON in the Q-Copilot MCP panel.")
+
     def session_closed(self, session_id: str) -> None:
         with self._state_lock:
             self._approved.pop(session_id, None)
 
     def call_tool(self, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        off = self._switched_off(name)
+        if off is not None:
+            return _to_mcp_result(off)
         spec = self._registry.get_tool(name)
         if spec is None or name in HIDDEN_FROM_MCP:
             return _to_mcp_result(tool_error(f"Unknown tool '{name}'. Call tools/list for valid names.", code="UNKNOWN_TOOL"))
@@ -202,6 +220,9 @@ class McpBridge(QObject):
     # ------------------------------------------------------------------ steps
     def _prepare_on_main(self, session_id: str, spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
         name = spec.name
+        off = self._switched_off(name)  # OFF was clicked while this call waited for the main thread
+        if off is not None:
+            return off
         mode = self._settings.permission_mode
 
         if mode == "ask" and spec.effective_danger(args) != "read":
@@ -251,12 +272,18 @@ class McpBridge(QObject):
                     suggestion="Do not retry automatically; ask the user how to proceed.",
                 )
 
+        off = self._switched_off(name)  # OFF was clicked while the question was open
+        if off is not None:
+            return off
         out: dict[str, Any] = {"args": args, "auto_healed": pf.get("auto_healed") or []}
         if name in PREFETCH_TOOLS:
             out["net_config"] = capture_qgis_net_config()
         return out
 
     def _execute_on_main(self, name: str, args: dict[str, Any], cancel_ev: threading.Event) -> dict[str, Any]:
+        off = self._switched_off(name)  # OFF was clicked between the check and this step
+        if off is not None:
+            return off
         self._log(f"▶ {humanize_tool_call(name, args)}")
         t0 = time.monotonic()
         set_active_cancel_event(cancel_ev)

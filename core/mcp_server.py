@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import threading
 import time
 import uuid
@@ -61,6 +62,8 @@ class McpBackend(Protocol):
 
     def session_closed(self, session_id: str) -> None: ...
 
+    def set_accepting(self, on: bool) -> None: ...
+
 
 class _RpcError(Exception):
     def __init__(self, code: int, message: str) -> None:
@@ -84,9 +87,22 @@ class McpProtocol:
         self._backend = backend
         self._lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._stopped = False
         self.calls_total = 0
         self.last_call: str = ""
         self.last_call_at: float = 0.0
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def stop(self) -> None:
+        """The server was switched OFF: refuse every message from now on and close all sessions."""
+        self._stopped = True
+        with self._lock:
+            sessions = list(self._sessions)
+        for sid in sessions:
+            self.close_session(sid)
 
     # ---- session bookkeeping -------------------------------------------------
     @property
@@ -168,6 +184,9 @@ class McpProtocol:
             # A response from the client (we never send requests) - acknowledge silently.
             return None, session_id
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if self._stopped:  # read just before OFF was clicked
+            return (None if is_notification else _error_response(
+                msg_id, INTERNAL_ERROR, "Q-Copilot MCP was switched OFF in QGIS.")), session_id
 
         try:
             if method == "initialize":
@@ -267,6 +286,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_status(status, message, {**(extra_headers or {}), "Connection": "close"})
 
     def _guard(self) -> bool:
+        if self.mcp.stopped:
+            self._refuse(503, "Q-Copilot MCP is switched OFF in QGIS")
+            return False
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path != MCP_PATH:
             self._refuse(404, f"Not found. The MCP endpoint is {MCP_PATH}")
@@ -332,14 +354,57 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(200, None, {"Connection": "close"})
 
 
+class _Server(ThreadingHTTPServer):
+    """Keeps the connections that are open, so that OFF can end them: an agent keeps its connection open
+    between calls, and its handler thread would otherwise go on serving it."""
+
+    daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._open: set[Any] = set()
+        self._open_lock = threading.Lock()
+        self._stopping = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._open_lock:
+            accepted = not self._stopping
+            if accepted:
+                self._open.add(request)
+        if accepted:
+            super().process_request(request, client_address)
+        else:
+            self.shutdown_request(request)
+
+    def shutdown_request(self, request: Any) -> None:
+        with self._open_lock:
+            self._open.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # mostly a connection that OFF or the client ended while a response was being written
+        _LOG.debug("MCP connection %s ended with an error", client_address, exc_info=True)
+
+    def end_open_connections(self) -> None:
+        with self._open_lock:
+            self._stopping = True
+            open_now = list(self._open)
+        for request in open_now:
+            try:
+                request.shutdown(socket.SHUT_RDWR)  # wakes the handler thread, which then closes it
+            except OSError:
+                _LOG.debug("MCP connection was already closed", exc_info=True)
+
+
 class McpHttpServer:
     """Owns the listening socket and its background thread."""
 
     def __init__(self, backend: McpBackend, *, port: int = 8765, host: str = "127.0.0.1") -> None:
+        self._backend = backend
         self.protocol = McpProtocol(backend)
         self._host = host
         self._port = int(port)
-        self._httpd: ThreadingHTTPServer | None = None
+        self._httpd: _Server | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -358,17 +423,24 @@ class McpHttpServer:
         if self.running:
             return
         handler = type("_BoundHandler", (_Handler,), {"mcp": self.protocol})
-        httpd = ThreadingHTTPServer((self._host, self._port), handler)
-        httpd.daemon_threads = True
+        httpd = _Server((self._host, self._port), handler)
         self._httpd = httpd
+        self._backend.set_accepting(True)
         self._thread = threading.Thread(target=httpd.serve_forever, name="q_copilot_mcp-http", daemon=True)
         self._thread.start()
         _LOG.info("Q-Copilot MCP server listening on %s", self.url)
 
     def stop(self) -> None:
+        """Switches OFF at once: calls still waiting for QGIS are refused, and connected agents are disconnected."""
+        try:
+            self._backend.set_accepting(False)
+        except Exception:
+            _LOG.debug("set_accepting hook failed", exc_info=True)
+        self.protocol.stop()
         httpd, self._httpd = self._httpd, None
         if httpd is not None:
             try:
+                httpd.end_open_connections()
                 httpd.shutdown()
             finally:
                 httpd.server_close()

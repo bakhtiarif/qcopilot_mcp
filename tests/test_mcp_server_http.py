@@ -20,6 +20,8 @@ CALL = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": 
 class FakeBackend:
     def __init__(self):
         self.calls = []
+        self.accepting = []
+        self.closed_sessions = []
 
     def server_info(self):
         return {"name": "test", "version": "0"}
@@ -35,7 +37,10 @@ class FakeBackend:
         return {"content": [], "isError": False}
 
     def session_closed(self, session_id):
-        pass
+        self.closed_sessions.append(session_id)
+
+    def set_accepting(self, on):
+        self.accepting.append(on)
 
 
 def request(method="POST", headers=None, body=b""):
@@ -159,6 +164,72 @@ class WebPagesAreRefused(ServerTestCase):
         statuses, closed = self.exchange(raw)
         self.assertEqual(len(statuses), 1)
         self.assertTrue(closed)
+        self.assertEqual(self.backend.calls, [])
+
+
+
+def read_response(sock):
+    """Reads one HTTP response; returns (status, headers text, body) or None when the server closed the connection."""
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return None
+            data += chunk
+        head, body = data.split(b"\r\n\r\n", 1)
+        length = int(re.search(rb"Content-Length: (\d+)", head).group(1))
+        while len(body) < length:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return None
+            body += chunk
+    except (ConnectionError, socket.timeout):
+        return None
+    return int(head.split(b" ", 2)[1]), head.decode("latin-1"), body
+
+
+INITIALIZE = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                         "params": {"clientInfo": {"name": "agent"}}}).encode()
+
+
+class SwitchingOff(ServerTestCase):
+    def test_off_ends_connections_that_are_still_open(self):
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=5) as sock:
+            sock.sendall(json_post())
+            self.assertEqual(read_response(sock)[0], 200)
+            self.server.stop()
+            try:
+                sock.sendall(json_post())
+            except ConnectionError:
+                pass
+            self.assertIsNone(read_response(sock))
+        self.assertEqual(self.backend.calls, ["delete_everything"])
+
+    def test_off_refuses_new_connections(self):
+        port = self.server.port
+        self.server.stop()
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+    def test_off_tells_the_backend_and_closes_the_sessions(self):
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=5) as sock:
+            sock.sendall(json_post(body=INITIALIZE))
+            status, head, _body = read_response(sock)
+        self.assertEqual(status, 200)
+        session = re.search(r"Mcp-Session-Id: (\S+)", head).group(1)
+        self.assertEqual(self.backend.accepting, [True])
+        self.server.stop()
+        self.assertEqual(self.backend.accepting, [True, False])
+        self.assertEqual(self.backend.closed_sessions, [session])
+        self.assertEqual(self.server.protocol.session_count, 0)
+
+    def test_a_request_that_was_already_read_is_refused(self):
+        protocol = self.server.protocol
+        self.server.stop()
+        response, _session = protocol.handle_payload(json.loads(CALL), "")
+        self.assertIn("error", response)
+        self.assertIn("OFF", response["error"]["message"])
         self.assertEqual(self.backend.calls, [])
 
 
