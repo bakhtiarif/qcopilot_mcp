@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.8.0
+version=2.9.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,12 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.9.0
+    - Stop and OFF now cancel a long Processing tool in the middle: algorithms run as QGIS tasks, as in the Processing dialog, so QGIS stays usable while they run
+    - Addresses on this computer and the local network, and those in the QGIS proxy exclusion list, no longer go through the proxy
+    - Web services receive a User-Agent with the plugin name and its real version
+    - Messages that point to the Folders and Data Connections buttons use one wording everywhere
+    - Code shared with Q-Copilot is now identical in both plugins and checked by tests, so fixes reach both
     2.8.0
     - Security: a query on a data connection runs read-only unless the connection is Read & Write. Processing tools that run SQL or import into a Read-Only connection or folder are refused with READ_ONLY_TARGET, also gdal:ogrinfo with a changing -sql
     - Security on Windows: a second QGIS can no longer take the same port silently, and get_project_context names the project. Protected files cannot be reached through ::$DATA or -wal names, broad folders such as C:\Users, ProgramData and AppData cannot be connected, and more password forms are hidden
