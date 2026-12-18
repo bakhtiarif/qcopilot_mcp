@@ -41,7 +41,7 @@
     "tests/test_unsaved_work.py": "d4f192f04ef50f9c3d43736f2c2c97a1697c836c11d81c27739c85314bc523da",
     "tools/browser_connection_tools.py": "0236a58192b3e7b5da52caf38785b4fc7de8f8c7ab61d4c14b34f591886fff85",
     "tools/cartography_layout_tools.py": "1991e1889a4b1ccc5a7dc23e1f1d2697048b488b362d9955aa32951701c929a4",
-    "tools/editing_tools.py": "9f335ec51fcef926b536370f2fda12b0dc3af23e308e4a80d6ab21fecd7982eb",
+    "tools/editing_tools.py": "72ad8504e5763778abd415d7eb311dc99262d9eb3dbf42d1ed973d3bbd8fb78d",
     "tools/geoqc_tools.py": "ba6d71aa303d99d33e26affae8e944114ddb87622c39eb6c6d39a19613388fbb",
     "tools/open_datasets.py": "be88d4b7a362e0a793931f4237c729e153658adbb019c7fcd03fae8f77f1f9f3",
     "tools/open_geodata_tools.py": "ca99bc7e558ea583e844cd465c76940496d6c15b4a391bd80fea639f096f2a53",

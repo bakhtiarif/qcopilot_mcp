@@ -17,7 +17,7 @@ import os
 from typing import Any
 
 from ..core.approval import Notice
-from ..core.compat import fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform, qgs_field, qt_enum
+from ..core.compat import fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform, qgs_field
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.settings import SettingsStore
 from ..core.spatial_harness import resolve_qgis_layer
@@ -810,7 +810,7 @@ def _open_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
     target, err = _project_to_open(args, settings)
     if err:
         return err
-    only_file = qt_enum(Qgis, "ProjectReadFlag.DontResolveLayers") or QgsProject.FlagDontResolveLayers
+    only_file = Qgis.ProjectReadFlag.DontResolveLayers  # QGIS 3.26+, scoped as QGIS 4 needs
     probe = QgsProject()
     if not probe.read(target, only_file):
         return tool_error(f"QGIS cannot read this project: {probe.error()}. The current project stays open.", code="OPEN_FAILED")
