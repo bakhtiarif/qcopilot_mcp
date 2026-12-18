@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.7.2
+version=2.8.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,24 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.8.0
+    - Security: a query on a data connection runs read-only unless the connection is Read & Write. Processing tools that run SQL or import into a Read-Only connection or folder are refused with READ_ONLY_TARGET, also gdal:ogrinfo with a changing -sql
+    - Security on Windows: a second QGIS can no longer take the same port silently, and get_project_context names the project. Protected files cannot be reached through ::$DATA or -wal names, broad folders such as C:\Users, ProgramData and AppData cannot be connected, and more password forms are hidden
+    - Approvals: the dialog names the agent that asks and closes itself as a Deny after about 10 minutes (APPROVAL_TIMEOUT). Applying a map theme counts as a change, a STAC search sent to an address outside the built-in catalogs is asked first, and a failing pre-check stops the call (PREFLIGHT_FAILED)
+    - First start: the permission mode starts at Careful, and Connected Folders and data connections of the Q-Copilot chat plugin are copied only after you say yes
+    - Spatial checks: buffer and offset distances are found from the algorithm itself, also when given as text or with a file as input. National data gets an equal-area CRS for areas, a single point gets its local UTM zone, and difference, disjoint and joins of layers that do not overlap run with a warning
+    - Two layers with the same name return AMBIGUOUS_LAYER with their layer IDs instead of one being picked silently
+    - spatial_aggregate_smart counts each feature once: a polygon across two zones is split by area and a point on a boundary is counted once. Ellipsoidal area uses the ellipsoid of the layer CRS and existing fields are not overwritten
+    - A wrong expression or field name returns an error instead of empty results. The project summary reports a missing CRS as null, lists how many layers were left out, and gives dates in ISO format
+    - Thematic maps: diverging palettes meet at 0, empty values get a No data class, values beyond 24 categories go to Other values, and the layer order changes only with reorder_layers=true
+    - Field Calculator: the type of a new field is chosen from all values, not the first one
+    - Open data: missing DEM tiles are reported instead of being read as sea or 0 m, rasters keep nodata and the source grid, earthquakes on the end date are included and the 5000 event limit is reported, and geoBoundaries downloads are reused
+    - OpenStreetMap: relations become multipolygons, points, lines and polygons are loaded as separate layers, a timeout is reported as OVERPASS_INCOMPLETE instead of no data, the ODbL licence is stored with each layer, and output_folder chooses where the files go
+    - Data connections and folders: a WHERE filter with an unknown column returns BAD_FILTER, File Geodatabase (.gdb) folders load, and a load that loads nothing returns NOTHING_LOADED. Disable All in the Data Connections dialog works
+    - Print layouts get a north arrow and a line with the data source, CRS and date
+    - Bookmarks: list, add, zoom to and remove spatial bookmarks with manage_bookmarks_and_themes
+    - Panel: a Tools choice offers all tools or a shorter list of 30 core tools for agents that handle long tool lists poorly
+    - QGIS 4: deprecated style and legend calls are replaced, and unused chat code is removed
     2.7.2
     - Security: switching the server OFF now disconnects agents that are already connected. Their open connections are closed, their sessions end, and new requests are refused until you switch it ON again
     - A call that is still waiting for QGIS when you switch OFF, including one whose approval dialog is open, does not run, and the agent gets SERVER_OFF. "Allow for this session" approvals in Careful mode are forgotten and are asked again after ON
