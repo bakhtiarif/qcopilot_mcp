@@ -117,7 +117,7 @@ To use it in one project only, put a `.mcp.json` file in the project folder inst
 
 To remove it again: `claude mcp remove qgis --scope user`.
 
-**Other MCP clients**: point them to `http://127.0.0.1:8765/mcp` (Streamable HTTP, no authentication header). For stdio-only clients, run `python mcp_stdio_bridge.py --port 8765` as the server command.
+**Other MCP clients**: point them to `http://127.0.0.1:8765/mcp` (Streamable HTTP, no authentication header). Requests must be sent as `Content-Type: application/json` with a `Content-Length`; chunked bodies are refused with 411. For stdio-only clients, run `python mcp_stdio_bridge.py --port 8765` as the server command.
 
 ## Where your data is processed
 **GIS processing runs on your computer.** Overlays, buffers, GeoQC, styling, layouts and exports are done by your own QGIS. The MCP server is a small local program inside QGIS, not a cloud service. Layers that come from a database or web service are still read from that server.
@@ -244,7 +244,7 @@ Registered tools still obey the **Permission** mode and approval dialogs like bu
 - Never link the source folder into a QGIS profile's `python/plugins` folder (junction or symlink). Installing a ZIP or uninstalling there deletes the linked folder's contents.
 
 ## How it works and what it protects
-- **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header are rejected, so web pages in your browser cannot drive QGIS. Programs running on your own computer can connect, so switch the server OFF in the panel when you don't need it.
+- **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header, or with `Origin: null`, are rejected. Every request must be JSON, which a browser sends to another site only after a permission check (CORS preflight) that this server never grants, and a refused request closes its connection, so nothing hidden behind it is read. Web pages in your browser therefore cannot drive QGIS. Programs running on your own computer can connect, so switch the server OFF in the panel when you don't need it.
 - **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. "Allow for this session" covers one tool and one action, for example renaming files but not deleting them. Calls that delete, overwrite, or save edits for good are asked every time. *Autopilot* runs changes without asking, with the exceptions below. `run_pyqgis` never runs code by itself: it opens the code in the QGIS Python Console editor, and nothing happens until you click Run Script. Feature edits are kept unsaved in the layer's edit buffer, where Ctrl+Z works, unless you or the agent saves them; saved edits cannot be undone. Project files are opened and saved only inside Connected Folders, and opening or creating a project never discards unsaved work unless you agree.
 - **Some calls are asked every time, in every mode.** The dialog appears, also in *Autopilot*, before a call would:
   - throw away unsaved work, such as your edits, a temporary layer, or an unsaved project. The dialog lists what would be lost;

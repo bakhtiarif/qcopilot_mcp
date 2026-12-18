@@ -12,8 +12,11 @@ This module deliberately imports nothing from `qgis` / Qt: all QGIS access goes 
 
 Security model (no token, so clients need zero configuration beyond the URL):
 - Binds to `127.0.0.1` only, so other machines cannot connect.
-- `Host` must be a loopback name and any `Origin` must be loopback. Web pages open in a browser
-  therefore cannot drive QGIS (DNS-rebinding / cross-site request defence).
+- `Host` must be a loopback name and any `Origin` must be loopback (`Origin: null` is refused).
+  A POST must be `application/json` with one `Content-Length` and no `Transfer-Encoding`: a browser
+  sends JSON to another origin only after a CORS preflight, which this server never allows. Every
+  refused request closes its connection, so a second request hidden in its body is never read.
+  Web pages open in a browser therefore cannot drive QGIS (DNS-rebinding / cross-site request defence).
 - What an agent may change is governed by the permission mode, the in-QGIS approval dialog,
   (see `core/mcp_bridge.py`).
 """
@@ -258,33 +261,46 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_status(self, status: int, message: str, extra_headers: dict[str, str] | None = None) -> None:
         self._send_json(status, {"error": message}, extra_headers)
 
+    def _refuse(self, status: int, message: str, extra_headers: dict[str, str] | None = None) -> None:
+        """Answers and closes the connection, so unread bytes of this request are never parsed as a next request."""
+        self.close_connection = True
+        self._send_status(status, message, {**(extra_headers or {}), "Connection": "close"})
+
     def _guard(self) -> bool:
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path != MCP_PATH:
-            self._send_status(404, f"Not found. The MCP endpoint is {MCP_PATH}")
+            self._refuse(404, f"Not found. The MCP endpoint is {MCP_PATH}")
             return False
         host = _host_only(self.headers.get("Host", ""))
         if host and host not in _LOOPBACK_HOSTS:
-            self._send_status(403, "Forbidden host")
+            self._refuse(403, "Forbidden host")
             return False
         origin = str(self.headers.get("Origin") or "").strip()
-        if origin and origin.lower() != "null":
-            o_host = _host_only(urlsplit(origin).netloc)
-            if o_host not in _LOOPBACK_HOSTS:
-                self._send_status(403, "Forbidden origin")
-                return False
+        # "null" comes from sandboxed frames and local HTML files, so it is a web page too
+        if origin and (origin.lower() == "null" or _host_only(urlsplit(origin).netloc) not in _LOOPBACK_HOSTS):
+            self._refuse(403, "Forbidden origin")
+            return False
         return True
 
     # ---- verbs --------------------------------------------------------------
     def do_POST(self) -> None:  # noqa: N802
         if not self._guard():
             return
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or not lengths:
+            self._refuse(411, "Send the body with a Content-Length header and without Transfer-Encoding")
+            return
+        # A browser can send JSON to another origin only after a CORS preflight, which this server never allows
+        media_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            self._refuse(415, "Content-Type must be application/json")
+            return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(lengths[0]) if len(lengths) == 1 else -1
         except ValueError:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send_status(413, "Request body too large or invalid Content-Length")
+            self._refuse(413, "Request body too large or invalid Content-Length")
             return
         raw = self.rfile.read(length) if length else b""
         try:
@@ -305,13 +321,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         # No server-initiated stream is offered.
-        self._send_status(405, "SSE stream not supported; use POST", {"Allow": "POST, DELETE"})
+        self._refuse(405, "SSE stream not supported; use POST", {"Allow": "POST, DELETE"})
 
     def do_DELETE(self) -> None:  # noqa: N802
         if not self._guard():
             return
         self.mcp.close_session(str(self.headers.get("Mcp-Session-Id") or ""))
-        self._send_json(200, None)
+        # a body is never read here, so the connection ends with the session
+        self.close_connection = True
+        self._send_json(200, None, {"Connection": "close"})
 
 
 class McpHttpServer:
