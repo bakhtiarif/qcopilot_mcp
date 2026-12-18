@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Local MCP server that lets external AI agents (Claude Code, Antigravity) operate QGIS with the Q-Copilot spatial tool suite: Processing, GeoQC topology audits, cartography, layouts, Connected Folders and QGIS Browser connections.
-version=2.7.0
+version=2.7.1
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -31,6 +31,9 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,mcp,model context protocol,claude,antigravity,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,pyqgis
 changelog=
+    2.7.1
+    - Security: web pages in your browser can no longer call tools through the local MCP server. Requests with "Origin: null" (local HTML files, sandboxed frames) are refused, a request body must be JSON, and a refused request closes its connection, so nothing hidden behind it is read
+    - MCP clients must send requests as Content-Type: application/json with a Content-Length; chunked bodies are refused with 411. The MCP specification asks for this, and the included stdio bridge does it
     2.7.0
     - Some calls are asked every time, in every mode including Autopilot: calls that would throw away unsaved work (your edits, a temporary layer, an unsaved project), open or write a file outside your Connected Folders, or let a Processing tool run Python code, start another program or send a file to a web address. The dialog shows the path, the code or what would be lost
     - Careful mode: "Allow for this session" covers one tool and one action only. Deleting, overwriting and saving edits are asked every time, and Processing tools that run SQL or import into a database count as destructive
