@@ -186,6 +186,16 @@ def build_dock_stylesheet(t: ThemePalette) -> str:
         border-color: {t.accent};
         background-color: {t.surface_hover};
     }}
+    QLabel[chip="true"] {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        border-radius: 8px;
+        padding: 6px 10px;
+    }}
+    QLabel[chip="true"]:hover, QLabel[chip="true"]:focus {{
+        border-color: {t.accent};
+        background-color: {t.surface_hover};
+    }}
     QPushButton[danger="true"] {{
         background-color: {t.danger};
         color: #FFFFFF;

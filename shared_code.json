@@ -53,6 +53,6 @@
     "ui/__init__.py": "72f1bc3728f4bda7cfea501764d5d1adf00046d385d8030dd985275942967247",
     "ui/connections_dialog.py": "eae69a60fc4b75f2efb2fc27e7b6104912d27635ccc25f851ff4b89302758ead",
     "ui/folders_dialog.py": "0724cc1d3f9406735a8e39ff0cb23ee80ee647cc2da88a4b3cb5952ce169fc60",
-    "ui/theme.py": "7a66429d6142a1b6e26f355a0c92ef8ff6bd9e625c5de9b3aee101b4e73ac98d"
+    "ui/theme.py": "d759ed3883a0190945855aeb3ce6d13f26a809fa30182fbd77a214bbea8208d6"
   }
 }
