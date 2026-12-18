@@ -88,6 +88,15 @@ class PreflightAndAgentTests(BridgeTestCase):
         self.assertIn("CRS lookup broke", result["_error"])
         self.assertEqual((self.asked, self.ran), ([], []))
 
+    @unittest.skipIf(start_qgis() is None, "needs a headless QGIS (python-qgis)")
+    def test_an_open_data_folder_that_is_not_connected_is_refused_before_anybody_is_asked(self):
+        props = {"source": TEXT, "output_folder": TEXT, "bbox_wgs84": {"type": "array", "items": {"type": "number"}}}
+        self.bridge._registry.register(reg.ToolSpec(name="load_open_dataset", description="d", danger="write", handler=self.run_tool,
+                                                    parameters={"type": "object", "properties": props, "required": ["source"]}))
+        res = self.call("load_open_dataset", source="copernicus_dem", bbox_wgs84=[106.7, -6.4, 107.0, -6.1],
+                        output_folder="C:/not/connected")
+        self.assertEqual((res.get("code"), self.asked, self.ran), ("PATH_NOT_ALLOWED", [], []))
+
     def test_the_question_names_the_agent_of_that_session(self):
         self.bridge.client_label = {"a": "Claude Code 2.1", "b": "Antigravity 1.0"}.get
         self.call("files", session="b", action="rename")

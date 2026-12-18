@@ -256,6 +256,8 @@ class McpBridge(QObject):
             from ..tools.open_datasets import resolve_open_dataset_on_main
 
             resolve_open_dataset_on_main(args, self._settings)
+            if args.get("_area_error"):  # a layer that is not there or a folder that is not connected: nothing is asked
+                return args.pop("_area_error")
 
         try:
             pf = preflight_check_tool_call(name, args)  # may auto-heal `args` in place
