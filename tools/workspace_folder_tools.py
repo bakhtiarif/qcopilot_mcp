@@ -533,6 +533,7 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
     max_layers = max(1, min(100, int(args.get("max_layers") or 40)))
 
     candidates: list[tuple[str, str, list[str], bool]] = []
+    not_loaded: list[str] = []
     total_raster_bytes = 0
 
     def _ensure_group(parts: list[str]):
@@ -543,6 +544,23 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
             nxt = cur.findGroup(p)
             cur = nxt if nxt is not None else cur.addGroup(p)
         return cur
+
+    def _enqueue_geodatabase(gdb_path: str, grp_parts: list[str]) -> None:
+        """An Esri File Geodatabase is a folder: each of its feature classes becomes a layer."""
+        from osgeo import ogr
+
+        if pattern and not fnmatch.fnmatch(os.path.basename(gdb_path).lower(), f"*{pattern}*"):
+            return
+        data = ogr.Open(gdb_path)
+        if data is None:
+            not_loaded.append(os.path.basename(gdb_path))
+            return
+        wanted = {s.lower() for s in (args.get("sublayers") or [])}
+        for i in range(data.GetLayerCount()):
+            name = data.GetLayer(i).GetName()
+            if len(candidates) < max_layers and (not wanted or name.lower() in wanted):
+                candidates.append((f"{gdb_path}|layername={name}", name, grp_parts, False))
+        data = None
 
     def _enqueue_file(fpath: str, grp_parts: list[str]) -> None:
         nonlocal total_raster_bytes
@@ -579,6 +597,8 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
     top_grp = str(args.get("root_group_name") or "").strip()
     if os.path.isfile(src_path):
         _enqueue_file(src_path, [top_grp] if top_grp else [])
+    elif src_path.rstrip("/\\").lower().endswith(".gdb"):
+        _enqueue_geodatabase(src_path.rstrip("/\\"), [top_grp] if top_grp else [])
     else:
         root_lbl = top_grp or os.path.basename(src_path.rstrip("/\\")) or (cf.label if cf else "Workspace")
         for dp, dns, fns in os.walk(src_path):
@@ -586,6 +606,9 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
             rel_d = safe_relpath(dp, src_path)
             rel_parts = [] if rel_d in (".", "") else [p for p in rel_d.split("/") if p]
             g_parts = [root_lbl, *rel_parts]
+            for gdb in [d for d in dns if d.lower().endswith(".gdb")]:
+                dns.remove(gdb)  # its files are not datasets of their own
+                _enqueue_geodatabase(os.path.join(dp, gdb), g_parts)
             for fn in sorted(fns):
                 _enqueue_file(os.path.join(dp, fn), g_parts)
             if not recursive:
@@ -597,6 +620,7 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
     for uri, dname, g_parts, is_r in candidates[:max_layers]:
         lyr = QgsRasterLayer(uri, dname, "gdal") if is_r else QgsVectorLayer(uri, dname, "ogr")
         if not lyr.isValid():
+            not_loaded.append(uri)
             continue
         base_f = uri.split("|", 1)[0]
         if auto_qml and not base_f.startswith("/vsi"):
@@ -622,13 +646,20 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
                 force_zoom=bool(args.get("zoom_to_loaded", True)),
             )
 
-    return {
+    if not loaded:
+        return tool_error("No layer was loaded: nothing there is a dataset QGIS can open." if not not_loaded
+                          else f"No layer was loaded: QGIS could not open {len(not_loaded)} dataset(s).",
+                          code="NOTHING_LOADED", not_loaded=not_loaded[:20])
+    out = {
         "status": "ok",
         "loaded_count": len(loaded),
         "visibility_paused_for_performance": pause_vis,
         "layers": loaded,
         "canvas_sync": canvas_sync,
     }
+    if not_loaded:
+        out["not_loaded"] = not_loaded[:20]
+    return out
 
 
 @export_tool

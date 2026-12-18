@@ -317,9 +317,11 @@ class BrowserConnectionsDialog(QDialog):
         self._update_summary_label()
 
     def _disable_all(self) -> None:
-        for k, (_en, wr) in list(self._policies.items()):
+        # The check boxes first: redrawing the table reads them back into the policies
+        self._set_visible_enabled(False)
+        for k, (_en, wr) in list(self._policies.items()):  # also the rows the filter hides
             self._policies[k] = (False, wr)
-        self._render_table()
+        self._update_summary_label()
 
     def _on_quick_add_service(self) -> None:
         dlg = QuickRegisterServiceDialog(self)

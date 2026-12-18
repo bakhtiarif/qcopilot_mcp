@@ -266,7 +266,9 @@ class LayoutCase(StyleCase):
         return layout
 
     def texts(self, name):
-        return [i.text() for i in self.manager.layoutByName(name).items() if hasattr(i, "text")]
+        """Label texts, without the source / CRS / date line a new layout gets (tested in test_layout_credits)."""
+        return [i.text() for i in self.manager.layoutByName(name).items()
+                if hasattr(i, "text") and not i.text().startswith(("Source: ", "CRS: "))]
 
     def names(self):
         return sorted(lay.name() for lay in self.manager.layouts())

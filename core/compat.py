@@ -340,7 +340,35 @@ def clean_attr_value(val: Any) -> Any:
             logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 187)
     if str(type(val)).endswith("QVariant'>") and not val:
         return None
+    if type(val).__name__ in ("QDate", "QDateTime", "QTime"):  # ISO text instead of "PyQt5.QtCore.QDate(2024, 1, 2)"
+        from qgis.PyQt.QtCore import Qt
+
+        return val.toString(qt_enum(Qt, "DateFormat.ISODate", "ISODate"))
     return val
+
+
+def expression_problem(expression: str, layer: Any = None) -> str | None:
+    """Why a QGIS expression cannot be trusted on this layer, or None. A typo in a field name otherwise
+    gives NULL or no features at all, which reads like "there is no such data"."""
+    from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils, QgsFeatureRequest
+
+    exp = QgsExpression(str(expression or ""))
+    if exp.hasParserError():
+        return f"Expression syntax error: {exp.parserErrorString()}"
+    if layer is None or not hasattr(layer, "fields"):
+        return None
+    names = [f.name() for f in layer.fields()]
+    unknown = sorted(c for c in exp.referencedColumns() if c not in names and c != QgsFeatureRequest.ALL_ATTRIBUTES)
+    if unknown:
+        return f"Unknown field {', '.join(repr(c) for c in unknown)} on layer '{layer.name()}'. Its fields are: {', '.join(names[:60])}"
+    ctx = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
+    exp.prepare(ctx)
+    for feature in layer.getFeatures(QgsFeatureRequest().setLimit(1)):
+        ctx.setFeature(feature)
+        exp.evaluate(ctx)
+        if exp.hasEvalError():
+            return f"Expression error on layer '{layer.name()}': {exp.evalErrorString()}"
+    return None
 
 
 def qgis_layout_mm_unit() -> Any:

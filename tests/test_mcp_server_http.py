@@ -235,3 +235,21 @@ class SwitchingOff(ServerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OnePortOneQgis(ServerTestCase):
+    def test_a_second_server_cannot_take_the_same_port(self):
+        """Two QGIS windows on one port: the agent would reach the wrong project when the first one closes."""
+        second = server_mod.McpHttpServer(FakeBackend(), port=self.server.port)
+        with self.assertRaises(OSError):
+            second.start()
+        second.stop()
+        self.assertEqual(self.exchange(json_post())[0], [200])
+
+
+class ClientNames(unittest.TestCase):
+    def test_the_label_of_a_session_names_its_client(self):
+        proto = server_mod.McpProtocol(FakeBackend())
+        sid = proto.open_session({"name": "Claude Code", "version": "2.1"})
+        self.assertEqual((proto.client_label(sid), proto.client_label(proto.open_session({})), proto.client_label("x")),
+                         ("Claude Code 2.1", "", ""))

@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import tempfile
 import urllib.error
 import urllib.parse
@@ -277,15 +278,21 @@ def _geoboundaries(args: dict[str, Any], net: dict[str, Any] | None) -> dict[str
         raise
     simplified = bool(args.get("simplified", True))
     url = meta.get("simplifiedGeometryGeoJSON" if simplified else "gjDownloadURL")
-    path = os.path.join(_out_dir(args), f"geoBoundaries_{iso3}_{level}{'_simplified' if simplified else ''}.geojson")
-    _download(url, path, net, timeout=300)
+    file_name = f"geoBoundaries_{iso3}_{level}{'_simplified' if simplified else ''}.geojson"
+    # one download per country and level, kept in the cache: a file a layer already has open is never written again
+    cached = os.path.join(_cache_dir(), file_name)
+    if not os.path.isfile(cached):
+        _download(url, cached, net, timeout=300)
     box = _bbox(args)
-    if box:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        keep = [f for f in data.get("features", []) if (fb := _coords_bbox(f.get("geometry"))) and _intersects(fb, box)]
-        path = path.replace(".geojson", f"_{_tag(box)}.geojson")
-        _write_geojson(path, keep)
+    path = os.path.join(_out_dir(args), file_name.replace(".geojson", f"_{_tag(box)}.geojson") if box else file_name)
+    if not os.path.isfile(path):
+        if box:
+            with open(cached, encoding="utf-8") as fh:
+                data = json.load(fh)
+            keep = [f for f in data.get("features", []) if (fb := _coords_bbox(f.get("geometry"))) and _intersects(fb, box)]
+            _write_geojson(path, keep)
+        else:
+            shutil.copyfile(cached, path)
     name = f"geoBoundaries {iso3} {level}"
     return _result([{"path": path, "kind": "vector", "name": name}], "geoboundaries",
                    license_text=str(meta.get("boundaryLicense") or ""),
@@ -306,22 +313,56 @@ def _tiles(bbox: list[float], step: int) -> list[tuple[int, int]]:
     return out
 
 
-def _warp_tiles(gdal: Any, sources: list[str], bbox: list[float], dst: str, *, resample: str = "nearest") -> tuple[int, list[str]]:
-    opened, missing = [], []
+def _tile_missing(message: str) -> bool:
+    """A tile the server does not have (HTTP 404: open sea, outside the dataset), as opposed to a failed download."""
+    text = str(message)
+    return "response code: 404" in text or "HTTP error code: 404" in text or "No such file or directory" in text or "does not exist in the file system" in text
+
+
+def _snapped(bbox: list[float], gt: tuple[float, ...]) -> list[float]:
+    """bbox widened to whole cells of the source grid, so every cell is copied as it is (no cell cut or counted twice)."""
+    x0, dx, y0, dy = gt[0], gt[1], gt[3], abs(gt[5])
+    eps = 1e-9
+    return [x0 + math.floor((bbox[0] - x0) / dx + eps) * dx, y0 - math.ceil((y0 - bbox[1]) / dy - eps) * dy,
+            x0 + math.ceil((bbox[2] - x0) / dx - eps) * dx, y0 - math.floor((y0 - bbox[3]) / dy + eps) * dy]
+
+
+def _warp_tiles(gdal: Any, sources: list[str], bbox: list[float], dst: str, *, resample: str = "nearest",
+                nodata: float | None = None) -> tuple[int, list[str]]:
+    """Mosaic of the tiles cut to bbox on the source grid. Tiles the server does not have stay no-data;
+    any other failure stops the download, so a broken connection never reads as sea or elevation 0."""
+    opened, missing, failed = [], [], []
     for src in sources:
+        tile = src.replace("\\", "/").rsplit("/", 1)[-1]
         try:
             ds = gdal.Open(src)
-            if ds is not None:
-                opened.append(src)
-        except RuntimeError:
-            missing.append(src.rsplit("/", 1)[-1])
+        except RuntimeError as exc:
+            if _tile_missing(str(exc)):
+                missing.append(tile)
+            else:
+                failed.append(f"{tile}: {exc}")
+            continue
+        if ds is None:
+            failed.append(f"{tile}: could not be opened")
+            continue
+        opened.append(src)
+        ds = None
+    if failed:
+        raise RuntimeError(f"{len(failed)} tile(s) could not be downloaded or read: {'; '.join(failed[:3])}")
     if not opened:
         return 0, missing
-    vrt = gdal.BuildVRT(f"/vsimem/{_tag(dst)}.vrt", opened)
-    gdal.Warp(dst, vrt, outputBounds=bbox, resampleAlg=resample,
-              creationOptions=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"])
-    vrt = None
-    gdal.Unlink(f"/vsimem/{_tag(dst)}.vrt")
+    vrt_path = f"/vsimem/{_tag(dst)}.vrt"
+    vrt = gdal.BuildVRT(vrt_path, opened, VRTNodata=nodata) if nodata is not None else gdal.BuildVRT(vrt_path, opened)
+    gt = vrt.GetGeoTransform()
+    options = {"outputBounds": _snapped(bbox, gt), "xRes": gt[1], "yRes": abs(gt[5]), "resampleAlg": resample,
+               "creationOptions": ["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"]}
+    if nodata is not None:
+        options["dstNodata"] = nodata
+    try:
+        gdal.Warp(dst, vrt, **options)
+    finally:
+        vrt = None
+        gdal.Unlink(vrt_path)
     return len(opened), missing
 
 
@@ -339,11 +380,13 @@ def _copernicus_dem(args: dict[str, Any], net: dict[str, Any] | None) -> dict[st
         srcs.append(f"/vsicurl/https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif")
     dst = os.path.join(_out_dir(args), f"copernicus_dem_{_tag(box)}.tif")
     with _gdal_network(net) as gdal:
-        used, missing = _warp_tiles(gdal, srcs, box, dst, resample="bilinear")
+        used, missing = _warp_tiles(gdal, srcs, box, dst, resample="bilinear", nodata=-9999.0)
     if not used:
-        return tool_error("No Copernicus DEM tiles cover this area (open sea?).", code="NO_DATA")
+        return tool_error("The Copernicus DEM has no tiles for this area (open sea or outside the dataset).", code="NO_DATA",
+                          tiles_missing=missing)
+    extra = {"note": "Cells without a DEM tile (open sea) are no-data (-9999), not elevation 0."} if missing else {}
     return _result([{"path": dst, "kind": "raster", "name": "Copernicus DEM GLO-30"}], "copernicus_dem",
-                   tiles_used=used, tiles_missing=missing)
+                   tiles_used=used, tiles_missing=missing, **extra)
 
 
 def _esa_worldcover(args: dict[str, Any], net: dict[str, Any] | None) -> dict[str, Any]:
@@ -363,9 +406,9 @@ def _esa_worldcover(args: dict[str, Any], net: dict[str, Any] | None) -> dict[st
         srcs.append(f"/vsicurl/https://esa-worldcover.s3.eu-central-1.amazonaws.com/{ver}/{year}/map/ESA_WorldCover_10m_{year}_{ver}_{tile}_Map.tif")
     dst = os.path.join(_out_dir(args), f"esa_worldcover_{year}_{_tag(box)}.tif")
     with _gdal_network(net) as gdal:
-        used, missing = _warp_tiles(gdal, srcs, box, dst)
+        used, missing = _warp_tiles(gdal, srcs, box, dst, nodata=0)
     if not used:
-        return tool_error("No WorldCover tiles cover this area.", code="NO_DATA")
+        return tool_error("No WorldCover tiles cover this area.", code="NO_DATA", tiles_missing=missing)
     return _result([{"path": dst, "kind": "raster", "name": f"ESA WorldCover {year}", "style": "worldcover"}], "esa_worldcover",
                    tiles_used=used, tiles_missing=missing)
 
@@ -421,13 +464,18 @@ def _dates(args: dict[str, Any], default_days: int) -> tuple[str, str]:
     return start, end
 
 
+_USGS_LIMIT = 5000
+
+
 def _usgs_earthquakes(args: dict[str, Any], net: dict[str, Any] | None) -> dict[str, Any]:
     box = _bbox(args)
     if box is None:
         return tool_error("usgs_earthquakes needs bbox_wgs84 (or layer / use_map_extent).", code="BAD_ARGUMENT")
     start, end = _dates(args, 30)
+    # USGS reads a date as 00:00 UTC: the day after end_date makes end_date itself count
+    until = (_dt.date.fromisoformat(end) + _dt.timedelta(days=1)).isoformat()
     q = urllib.parse.urlencode({
-        "format": "geojson", "starttime": start, "endtime": end, "orderby": "time", "limit": 5000,
+        "format": "geojson", "starttime": start, "endtime": until, "orderby": "time", "limit": _USGS_LIMIT,
         "minmagnitude": float(args.get("min_magnitude") if args.get("min_magnitude") is not None else 2.5),
         "minlongitude": box[0], "minlatitude": box[1], "maxlongitude": box[2], "maxlatitude": box[3],
     })
@@ -446,7 +494,13 @@ def _usgs_earthquakes(args: dict[str, Any], net: dict[str, Any] | None) -> dict[
         return {"status": "empty", "note": f"No earthquakes >= M{args.get('min_magnitude', 2.5)} in this area between {start} and {end}."}
     path = os.path.join(_out_dir(args), f"usgs_earthquakes_{start}_{end}_{_tag(box, args.get('min_magnitude'))}.geojson")
     _write_geojson(path, feats)
-    return _result([{"path": path, "kind": "vector", "name": f"USGS earthquakes {start} to {end}"}], "usgs_earthquakes", events=len(feats))
+    extra: dict[str, Any] = {}
+    if len(feats) >= _USGS_LIMIT:
+        extra = {"limit_reached": True,
+                 "note": f"USGS returns at most {_USGS_LIMIT} events: these are the {_USGS_LIMIT} most recent. "
+                         "Use a shorter period, a smaller area or a higher min_magnitude to get them all."}
+    return _result([{"path": path, "kind": "vector", "name": f"USGS earthquakes {start} to {end} (UTC)"}], "usgs_earthquakes",
+                   events=len(feats), **extra)
 
 
 _BMKG_FEEDS = {"latest_m5": "gempaterkini", "felt": "gempadirasakan", "latest": "autogempa"}

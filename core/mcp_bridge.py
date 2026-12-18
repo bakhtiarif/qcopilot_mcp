@@ -32,7 +32,7 @@ from .redaction import scrub_payload, scrub_secrets
 from .settings import SettingsStore
 from .path_guard import paths_outside_folders
 from .spatial_harness import build_post_execution_digest, preflight_check_tool_call
-from .tool_registry import ToolRegistry, ToolSpec, sanitize_schema, tool_error
+from .tool_registry import CORE_MCP_TOOLS, AmbiguousLayerError, ToolRegistry, ToolSpec, sanitize_schema, tool_error
 
 _LOG = logging.getLogger("q_copilot_mcp")
 LOG_TAG = "Q-Copilot MCP"
@@ -42,6 +42,9 @@ HIDDEN_FROM_MCP = frozenset({"ask_user"})
 PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog", "load_open_dataset"})
 OPEN_WORLD_TOOLS = PREFETCH_TOOLS | {"add_basemap_xyz", "connection_query_or_write", "connection_load_to_canvas"}
 CALL_TIMEOUT_SEC = 600.0
+# An unanswered approval dialog closes itself before the agent's call times out, so that the next call's
+# dialog never opens on top of a forgotten one.
+APPROVAL_TIMEOUT_SEC = CALL_TIMEOUT_SEC - 15.0
 MAX_TEXT_CHARS = 200_000
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
@@ -111,6 +114,8 @@ class McpBridge(QObject):
         self._approved: dict[str, set[str]] = {}
         self._accepting = True
         self._closed = False
+        # session id -> "Claude Code 2.1": set by the plugin to the server's session list, shown in approval dialogs
+        self.client_label: Callable[[str], str | None] = lambda _session_id: ""
         self._job_posted.connect(self._run_job, _queued_connection())
 
         meta = get_plugin_metadata()
@@ -161,6 +166,8 @@ class McpBridge(QObject):
         return MCP_INSTRUCTIONS
 
     def list_tools(self) -> list[dict[str, Any]]:
+        if str(getattr(self._settings, "tool_set", "all")) == "core":  # chosen in the panel; agents read it when they connect
+            return [dict(t) for t in self._tools if t["name"] in CORE_MCP_TOOLS]
         return [dict(t) for t in self._tools]
 
     def set_accepting(self, on: bool) -> None:
@@ -215,10 +222,18 @@ class McpBridge(QObject):
 
         if isinstance(res, dict) and prep.get("auto_healed"):
             res["_auto_healed"] = prep["auto_healed"]
+        if isinstance(res, dict) and prep.get("warnings"):
+            res["_warnings"] = prep["warnings"]
         return _to_mcp_result(res)
 
     # ------------------------------------------------------------------ steps
     def _prepare_on_main(self, session_id: str, spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._prepare_checked(session_id, spec, args)
+        except AmbiguousLayerError as exc:  # a layer name that several layers have: nothing is asked or run
+            return exc.as_error()
+
+    def _prepare_checked(self, session_id: str, spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
         name = spec.name
         off = self._switched_off(name)  # OFF was clicked while this call waited for the main thread
         if off is not None:
@@ -237,15 +252,21 @@ class McpBridge(QObject):
         if err is not None:
             return err
 
-        if name == "load_open_dataset":  # area (layer / map view) and output folder need QGIS objects: resolve here
+        if name in ("load_open_dataset", "fetch_osm_overpass"):  # area (layer / map view) and output folder need QGIS objects: resolve here
             from ..tools.open_datasets import resolve_open_dataset_on_main
 
             resolve_open_dataset_on_main(args, self._settings)
 
         try:
             pf = preflight_check_tool_call(name, args)  # may auto-heal `args` in place
-        except Exception as exc:
-            pf = {"ok": True, "auto_healed": [], "_pf_note": str(exc)}
+        except AmbiguousLayerError:
+            raise
+        except Exception as exc:  # an unchecked call must not run as if it had passed
+            _LOG.debug("Pre-flight check of %s failed", name, exc_info=True)
+            self._log(f"Pre-flight check of {name} failed: {exc}", "warning")
+            return tool_error(f"The safety check before `{name}` failed, so it did not run: {type(exc).__name__}: {exc}",
+                              code="PREFLIGHT_FAILED",
+                              suggestion="Check the layer and arguments, or tell the user what failed.")
         if not pf.get("ok", True):
             self._log(f"Pre-flight blocked {name}: {pf.get('error')}", "warning")
             return {
@@ -260,7 +281,13 @@ class McpBridge(QObject):
         question = approval_for(spec, args, mode, approved, notices=spec.collect_notices(args),
                                 outside_paths=paths_outside_folders(name, args, self._settings))
         if question is not None:
-            decision = self._ask_approval(name, args, question)
+            decision = self._ask_approval(name, args, question, agent=self._agent_name(session_id))
+            if decision == "timeout":
+                self._log(f"Nobody answered the approval for {name}", "warning")
+                return tool_error(
+                    f"Nobody answered the approval dialog for `{name}` in QGIS within {int(APPROVAL_TIMEOUT_SEC // 60)} minutes, "
+                    "so it did not run.", code="APPROVAL_TIMEOUT",
+                    suggestion="Ask the user whether they are at QGIS before trying again.")
             if decision == "allow_session" and question.session_key:
                 with self._state_lock:
                     approved.add(question.session_key)
@@ -275,7 +302,7 @@ class McpBridge(QObject):
         off = self._switched_off(name)  # OFF was clicked while the question was open
         if off is not None:
             return off
-        out: dict[str, Any] = {"args": args, "auto_healed": pf.get("auto_healed") or []}
+        out: dict[str, Any] = {"args": args, "auto_healed": pf.get("auto_healed") or [], "warnings": pf.get("warnings") or []}
         if name in PREFETCH_TOOLS:
             out["net_config"] = capture_qgis_net_config()
         return out
@@ -320,7 +347,15 @@ class McpBridge(QObject):
             _LOG.debug("MCP prefetch skipped for %s: %s", name, exc)
             return None
 
-    def _ask_approval(self, name: str, args: dict[str, Any], question: Approval) -> str:
+    def _agent_name(self, session_id: str) -> str:
+        try:
+            return str(self.client_label(session_id) or "")
+        except Exception:
+            _LOG.debug("No client name for session %s", session_id, exc_info=True)
+            return ""
+
+    def _ask_approval(self, name: str, args: dict[str, Any], question: Approval, agent: str = "") -> str:
+        from qgis.PyQt.QtCore import QTimer
         from qgis.PyQt.QtWidgets import QMessageBox
 
         parent = None
@@ -334,7 +369,7 @@ class McpBridge(QObject):
         info_icon = qt_enum(QMessageBox, "Icon.Question", "Question")
         box.setIcon(warn_icon if question.danger == "destructive" or question.notices else info_icon)
         box.setText(
-            f"An external MCP agent wants to run <b>{name}</b> ({question.danger}).<br><br>"
+            f"{_agent_html(agent)} wants to run <b>{name}</b> ({question.danger}).<br><br>"
             f"{_html_escape(humanize_tool_call(name, args))}"
             + (f"<br><br><b>Purpose:</b> {_html_escape(str(args.get('purpose') or ''))}"
                f"<pre style='font-size:11px;'>{_html_escape(str(args.get('code') or '')[:2500])}</pre>"
@@ -359,7 +394,20 @@ class McpBridge(QObject):
                 parent.activateWindow()
             except Exception:
                 _LOG.debug("Could not raise QGIS window")
+        expired: list[bool] = []
+
+        def give_up() -> None:
+            expired.append(True)
+            box.done(0)
+
+        timer = QTimer(box)
+        timer.setSingleShot(True)
+        timer.timeout.connect(give_up)
+        timer.start(int(APPROVAL_TIMEOUT_SEC * 1000))
         exec_dialog(box)
+        timer.stop()
+        if expired:
+            return "timeout"
         clicked = box.clickedButton()
         if clicked is btn_once:
             return "allow_once"
@@ -403,6 +451,11 @@ class McpBridge(QObject):
                 },
             })
         return tools
+
+
+def _agent_html(agent: str) -> str:
+    agent = str(agent or "").strip()[:80]
+    return f"The agent <b>{_html_escape(agent)}</b>" if agent else "An external MCP agent"
 
 
 def _notices_html(notices: tuple[str, ...]) -> str:

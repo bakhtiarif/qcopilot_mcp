@@ -150,6 +150,13 @@ class McpProtocol:
             except Exception:
                 _LOG.debug("session_closed hook failed", exc_info=True)
 
+    def client_label(self, sid: str) -> str:
+        """'Claude Code 2.1' for the session, or '' when its client did not say who it is."""
+        with self._lock:
+            c = (self._sessions.get(str(sid or "")) or {}).get("client") or {}
+        name = str(c.get("name") or "").strip()
+        return f"{name} {c.get('version') or ''}".strip() if name else ""
+
     def client_names(self) -> list[str]:
         with self._lock:
             out = []
@@ -359,12 +366,21 @@ class _Server(ThreadingHTTPServer):
     between calls, and its handler thread would otherwise go on serving it."""
 
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second QGIS listen on the same port, and requests then go to the wrong
+    # project when the first one closes. Elsewhere it only allows a restart while old connections wind down.
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._open: set[Any] = set()
         self._open_lock = threading.Lock()
         self._stopping = False
         super().__init__(*args, **kwargs)
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)  # nobody else may bind this port
+        super().server_bind()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         with self._open_lock:

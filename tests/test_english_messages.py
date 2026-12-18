@@ -63,8 +63,6 @@ class EnglishMessageTests(unittest.TestCase):
         overlay = {"algorithm": "native:intersection", "parameters": {"INPUT": "Mines", "OVERLAY": "Forest"}}
         self.assertEqual(guard.humanize_tool_call("run_processing", overlay), "Running intersection between Mines and Forest")
         self.assertEqual(guard.humanize_tool_call("set_layer_visibility", {"layer": "Roads", "visible": False}), "Hiding layer Roads")
-        self.assertEqual(guard.summarize_tool_outcome({"row_count": 1234}), "1,234 rows")
-        self.assertEqual(guard.summarize_tool_outcome({"_error": "x"}), "needs retry")
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ class BridgeTestCase(unittest.TestCase):
                                        parameters={"type": "object", "properties": {"uri": TEXT}}))
         self.bridge = bridge_mod.McpBridge(self.settings, registry)
         self.asked: list = []
+        self.agents: list = []
         self.answer = "allow_once"
         self.bridge._ask_approval = self.ask
 
@@ -44,8 +45,9 @@ class BridgeTestCase(unittest.TestCase):
         self.ran.append(args)
         return {"status": "done"}
 
-    def ask(self, _name, _args, question):
+    def ask(self, _name, _args, question, agent=""):
         self.asked.append(question)
+        self.agents.append(agent)
         return self.answer
 
     def call(self, name, session="s", **args):
@@ -60,7 +62,7 @@ class SwitchedOffTests(BridgeTestCase):
         self.assertEqual((self.asked, self.ran), ([], []))
 
     def test_a_call_still_waiting_when_off_is_clicked_does_not_run(self):
-        def ask_then_switch_off(_name, _args, question):
+        def ask_then_switch_off(_name, _args, question, agent=""):
             self.asked.append(question)
             self.bridge.set_accepting(False)
             return "allow_once"
@@ -76,6 +78,27 @@ class SwitchedOffTests(BridgeTestCase):
         self.assertEqual(self.call("files", action="rename"), {"status": "done"})
         self.assertEqual(len(self.asked), 2)
         self.assertEqual(len(self.ran), 2)
+
+
+class PreflightAndAgentTests(BridgeTestCase):
+    def test_a_preflight_that_fails_refuses_the_call(self):
+        with mock.patch.object(bridge_mod, "preflight_check_tool_call", side_effect=RuntimeError("CRS lookup broke")):
+            result = self.call("files", action="rename")
+        self.assertEqual(result["code"], "PREFLIGHT_FAILED")
+        self.assertIn("CRS lookup broke", result["_error"])
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+    def test_the_question_names_the_agent_of_that_session(self):
+        self.bridge.client_label = {"a": "Claude Code 2.1", "b": "Antigravity 1.0"}.get
+        self.call("files", session="b", action="rename")
+        self.assertEqual(self.agents, ["Antigravity 1.0"])
+
+    def test_an_unanswered_question_is_closed_before_the_call_times_out(self):
+        self.answer = "timeout"
+        result = self.call("files", action="rename")
+        self.assertEqual(result["code"], "APPROVAL_TIMEOUT")
+        self.assertEqual(self.ran, [])
+        self.assertLess(bridge_mod.APPROVAL_TIMEOUT_SEC, bridge_mod.CALL_TIMEOUT_SEC)
 
 
 class FlowTests(BridgeTestCase):
@@ -183,6 +206,33 @@ class DialogTests(unittest.TestCase):
         answer, text, buttons = self.ask(approval.Approval("destructive", None), "Allow once")
         self.assertEqual((answer, buttons), ("allow_once", ["Allow once", "Deny"]))
         self.assertNotIn("this session", text)
+
+    def test_the_dialog_names_the_agent(self):
+        seen = {}
+
+        def user(box):
+            seen["text"] = box.text()
+            box.buttons()[0].click()
+
+        with mock.patch.object(bridge_mod, "exec_dialog", user):
+            self.bridge._ask_approval("files", {"action": "rename"}, approval.Approval("write", None), agent="Claude <Code>")
+        self.assertIn("Claude &lt;Code&gt;", seen["text"])
+
+    def test_the_dialog_closes_itself_when_nobody_answers(self):
+        from qgis.PyQt.QtCore import QEventLoop, QTimer
+
+        def user(box):  # the real dialog, but never clicked; gives up after 5 s so the test cannot hang
+            loop = QEventLoop()
+            box.finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            box.open()
+            loop.exec()
+            seen["visible"] = box.isVisible()
+
+        seen = {}
+        with mock.patch.object(bridge_mod, "APPROVAL_TIMEOUT_SEC", 0.2), mock.patch.object(bridge_mod, "exec_dialog", user):
+            answer = self.bridge._ask_approval("files", {"action": "rename"}, approval.Approval("write", None))
+        self.assertEqual((answer, seen["visible"]), ("timeout", False))
 
     def test_notices_and_paths_are_shown_escaped_and_without_passwords(self):
         question = approval.Approval("write", None, ("lost: <b>x</b>\nsecond line",), ("<i>y</i>", "host=h password=hunter2"))

@@ -6,13 +6,15 @@ STAC API COG Search, and Standard XYZ Basemaps).
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
-import tempfile
+import re
 import urllib.parse
 import urllib.request
 from typing import Any
 
+from ..core.approval import Notice
 from ..core.compat import add_layer_cartographic, open_url_with_qgis_net
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
@@ -88,7 +90,147 @@ def _reverse_geocode(args: dict[str, Any]) -> dict[str, Any]:
     return _reverse_geocode_http(args)
 
 
+OSM_LICENSE = "Open Data Commons Open Database License (ODbL) 1.0"
+OSM_ATTRIBUTION = "© OpenStreetMap contributors"
+_OVERPASS_TIMEOUT = 50  # seconds the Overpass server may work; a query that needs longer ends with a `remark`
+
+# Closed ways that are areas, after the OSM wiki "Area" page and the area keys of the iD editor.
+_AREA_KEYS = frozenset({
+    "building", "building:part", "landuse", "amenity", "shop", "tourism", "historic", "office", "craft", "leisure",
+    "natural", "place", "boundary", "military", "water", "wetland", "aeroway", "man_made", "power", "public_transport",
+    "healthcare", "emergency", "golf", "area:highway", "indoor", "ruins", "landcover", "parking",
+})
+_LINE_VALUES = {
+    "natural": {"coastline", "cliff", "ridge", "arete", "tree_row", "valley", "earth_bank", "gully"},
+    "man_made": {"cutline", "embankment", "pipeline", "dyke", "groyne", "breakwater"},
+    "leisure": {"track", "slipway"},
+    "aeroway": {"taxiway", "runway", "parking_position"},
+    "power": {"line", "minor_line", "cable"},
+}
+_AREA_VALUES = {
+    "waterway": {"riverbank", "dock", "boatyard", "dam"},
+    "highway": {"rest_area", "services", "platform"},
+    "railway": {"platform", "station", "turntable"},
+}
+
+
+def _is_area(tags: dict[str, Any]) -> bool:
+    area = str(tags.get("area") or "")
+    if area in ("yes", "no"):
+        return area == "yes"
+    for key, value in tags.items():
+        if value in _AREA_VALUES.get(key, ()):
+            return True
+        if key in _AREA_KEYS and value != "no" and value not in _LINE_VALUES.get(key, ()):
+            return True
+    return False
+
+
+def _coords(points: Any) -> list[list[float]]:
+    return [[pt["lon"], pt["lat"]] for pt in (points or []) if isinstance(pt, dict) and "lon" in pt and "lat" in pt]
+
+
+def _rings(parts: list[list[list[float]]]) -> list[list[list[float]]]:
+    """Joins way pieces end to end into closed rings; a piece that cannot be closed is left out."""
+    todo = [list(part) for part in parts if len(part) >= 2]
+    rings = []
+    while todo:
+        ring = todo.pop(0)
+        while ring[0] != ring[-1]:
+            for i, part in enumerate(todo):
+                if part[0] == ring[-1]:
+                    ring = ring + part[1:]
+                elif part[-1] == ring[-1]:
+                    ring = ring + part[-2::-1]
+                elif part[-1] == ring[0]:
+                    ring = part[:-1] + ring
+                elif part[0] == ring[0]:
+                    ring = part[:0:-1] + ring
+                else:
+                    continue
+                todo.pop(i)
+                break
+            else:
+                break
+        if ring[0] == ring[-1] and len(ring) >= 4:
+            rings.append(ring)
+    return rings
+
+
+def _inside(point: list[float], ring: list[list[float]]) -> bool:
+    x, y = point
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def _relation_geometry(element: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """A multipolygon or boundary relation as a MultiPolygon with its holes; other relations (routes) as lines."""
+    ways = [(str(m.get("role") or ""), _coords(m.get("geometry")))
+            for m in element.get("members") or [] if m.get("type") == "way"]
+    if (element.get("tags") or {}).get("type") in ("multipolygon", "boundary"):
+        outers = _rings([c for role, c in ways if role != "inner"])
+        if outers:
+            polygons = [[outer] for outer in outers]
+            for hole in _rings([c for role, c in ways if role == "inner"]):
+                owner = next((poly for poly in polygons if _inside(hole[0], poly[0])), None)
+                if owner is not None:
+                    owner.append(hole)
+            return "polygons", {"type": "MultiPolygon", "coordinates": polygons}
+    lines = [c for _role, c in ways if len(c) >= 2]
+    return "lines", ({"type": "MultiLineString", "coordinates": lines} if lines else None)
+
+
+def osm_features(elements: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Overpass `out geom` elements as GeoJSON features, by geometry: points, lines and polygons."""
+    kinds: dict[str, list[dict[str, Any]]] = {"points": [], "lines": [], "polygons": []}
+    for el in elements:
+        etype = el.get("type")
+        props = dict(el.get("tags") or {})
+        props["osm_id"] = el.get("id")
+        props["osm_type"] = etype
+        kind, geom = "", None
+        if etype == "node" and "lon" in el and "lat" in el:
+            kind, geom = "points", {"type": "Point", "coordinates": [el["lon"], el["lat"]]}
+        elif etype == "way":
+            coords = _coords(el.get("geometry"))
+            if len(coords) >= 4 and coords[0] == coords[-1] and _is_area(props):
+                kind, geom = "polygons", {"type": "MultiPolygon", "coordinates": [[coords]]}
+            elif len(coords) >= 2:
+                kind, geom = "lines", {"type": "MultiLineString", "coordinates": [coords]}
+        elif etype == "relation":
+            kind, geom = _relation_geometry(el)
+        if geom:
+            kinds[kind].append({"type": "Feature", "properties": props, "geometry": geom})
+    return kinds
+
+
+def _ql_text(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _overpass_json(query: str, net_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"{_HTTPS}overpass-api.de/api/interpreter",
+        data=urllib.parse.urlencode({"data": query}).encode("utf-8"),
+        headers={"User-Agent": "QCopilot-QGIS-Plugin/1.0"},
+        method="POST",
+    )
+    with open_url_with_qgis_net(req, timeout=_OVERPASS_TIMEOUT + 15.0, net_config=net_config) as resp:
+        return json.loads(resp.read(25 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def _file_part(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")[:40]
+
+
 def _prefetch_osm_overpass_to_file(args: dict[str, Any], net_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .open_datasets import _out_dir, _tag, _write_geojson
+
+    if args.get("_area_error"):  # output_folder that is not a Read & Write Connected Folder
+        return args["_area_error"]
     bbox = args.get("bbox_wgs84") or []
     if not isinstance(bbox, list) or len(bbox) != 4:
         return tool_error("Provide `bbox_wgs84` as `[xmin_lon, ymin_lat, xmax_lon, ymax_lat]`.")
@@ -101,61 +243,71 @@ def _prefetch_osm_overpass_to_file(args: dict[str, Any], net_config: dict[str, A
 
     tag_key = str(args.get("tag_key") or "building").strip()
     tag_val = str(args.get("tag_value") or "").strip()
-    tag_expr = f'["{tag_key}"="{tag_val}"]' if tag_val else f'["{tag_key}"]'
+    tag_expr = f'["{_ql_text(tag_key)}"="{_ql_text(tag_val)}"]' if tag_val else f'["{_ql_text(tag_key)}"]'
     ov_bbox = f"({ymin},{xmin},{ymax},{xmax})"
-    ql = f"[out:json][timeout:30];(node{tag_expr}{ov_bbox};way{tag_expr}{ov_bbox};relation{tag_expr}{ov_bbox};);out geom;"
+    ql = (f"[out:json][timeout:{_OVERPASS_TIMEOUT}];"
+          f"(node{tag_expr}{ov_bbox};way{tag_expr}{ov_bbox};relation{tag_expr}{ov_bbox};);out geom;")
+    ov_data = _overpass_json(ql, net_config)
 
-    req = urllib.request.Request(
-        f"{_HTTPS}overpass-api.de/api/interpreter",
-        data=urllib.parse.urlencode({"data": ql}).encode("utf-8"),
-        headers={"User-Agent": "QCopilot-QGIS-Plugin/1.0"},
-        method="POST",
-    )
-    with open_url_with_qgis_net(req, timeout=40.0, net_config=net_config) as resp:
-        ov_data = json.loads(resp.read(25 * 1024 * 1024).decode("utf-8", errors="replace"))
-
-    features: list[dict[str, Any]] = []
-    for el in (ov_data.get("elements") or []):
-        etype = el.get("type")
-        props = dict(el.get("tags") or {})
-        props["osm_id"] = el.get("id")
-        geom = None
-        if etype == "node" and "lon" in el and "lat" in el:
-            geom = {"type": "Point", "coordinates": [el["lon"], el["lat"]]}
-        elif etype == "way" and isinstance(el.get("geometry"), list):
-            coords = [[pt["lon"], pt["lat"]] for pt in el["geometry"] if "lon" in pt and "lat" in pt]
-            if len(coords) >= 4 and coords[0] == coords[-1] and tag_key in ("building", "landuse", "natural", "leisure", "amenity", "water"):
-                geom = {"type": "Polygon", "coordinates": [coords]}
-            elif len(coords) >= 2:
-                geom = {"type": "LineString", "coordinates": coords}
-        if geom:
-            features.append({"type": "Feature", "properties": props, "geometry": geom})
-
-    if not features:
+    remark = str(ov_data.get("remark") or "").strip()
+    if "error" in remark.lower():  # the server stopped early (time or memory): what came back is not all there is
+        return tool_error(f"Overpass stopped before it finished, so the result would be incomplete: {remark}",
+                          code="OVERPASS_INCOMPLETE",
+                          suggestion="Use a smaller bbox or a more specific tag_value, then retry.")
+    kinds = osm_features(ov_data.get("elements") or [])
+    total = sum(len(feats) for feats in kinds.values())
+    if not total:
         return {"status": "empty", "features_fetched": 0, "note": "No OpenStreetMap elements matched in this bbox."}
 
-    tmp_fd, tmp_geojson = tempfile.mkstemp(prefix="qcopilot_osm_", suffix=".geojson")
-    os.close(tmp_fd)
-    with open(tmp_geojson, "w", encoding="utf-8") as fh:
-        json.dump({"type": "FeatureCollection", "features": features}, fh)
-    return {"_tmp_geojson": tmp_geojson, "_count": len(features), "_tag_key": tag_key, "_tag_val": tag_val}
+    folder = _out_dir(args)
+    base = "_".join(part for part in ("OSM", _file_part(tag_key), _file_part(tag_val), _tag(bbox, tag_key, tag_val),
+                                      _dt.datetime.now().strftime("%Y%m%d_%H%M%S")) if part)
+    files = []
+    for kind, feats in kinds.items():
+        if feats:
+            path = os.path.join(folder, f"{base}_{kind}.geojson")
+            _write_geojson(path, feats)
+            files.append({"kind": kind, "path": path})
+    return {"_files": files, "_count": total, "_tag_key": tag_key, "_tag_val": tag_val, "_in_temp": not args.get("_out_dir")}
 
 
 def _fetch_osm_overpass(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsProject, QgsVectorLayer
 
-    prep = args.get("_prefetched") if isinstance(args.get("_prefetched"), dict) else _prefetch_osm_overpass_to_file(args)
+    prep = args.get("_prefetched")
+    if not isinstance(prep, dict):  # direct call: resolve output_folder and download here
+        from .open_datasets import resolve_open_dataset_on_main
+
+        resolve_open_dataset_on_main(args)
+        prep = _prefetch_osm_overpass_to_file(args)
     if prep.get("_error") or prep.get("status") == "empty":
         return prep
-    tmp_geojson = str(prep["_tmp_geojson"])
     tag_key = str(prep.get("_tag_key") or "building")
     tag_val = str(prep.get("_tag_val") or "")
     lname = str(args.get("layer_name") or f"OSM_{tag_key}" + (f"_{tag_val}" if tag_val else "")).strip()
-    lyr = QgsVectorLayer(tmp_geojson, lname, "ogr")
-    if not lyr.isValid():
-        return tool_error("Failed loading fetched GeoJSON into QGIS.")
-    add_layer_cartographic(QgsProject.instance(), lyr)
-    return {"status": "ok", "layer_name": lyr.name(), "layer_id": lyr.id(), "features_fetched": int(prep["_count"])}
+    files = prep["_files"]
+    proj = QgsProject.instance()
+    layers = []
+    for item in files:
+        name = lname if len(files) == 1 else f"{lname} ({item['kind']})"
+        lyr = QgsVectorLayer(item["path"], name, "ogr")
+        if not lyr.isValid():
+            return tool_error(f"QGIS could not open the OpenStreetMap file '{item['path']}'.", code="LOAD_FAILED")
+        md = lyr.metadata()
+        md.setTitle(name)
+        md.setLicenses([OSM_LICENSE])
+        md.setRights([OSM_ATTRIBUTION])
+        md.setAbstract(f"OpenStreetMap features tagged {tag_key}{'=' + tag_val if tag_val else ''}, loaded by Q-Copilot MCP "
+                       f"from the Overpass API. {OSM_ATTRIBUTION}. License: {OSM_LICENSE}.")
+        lyr.setMetadata(md)
+        add_layer_cartographic(proj, lyr)
+        layers.append({"name": lyr.name(), "id": lyr.id(), "geometry": item["kind"], "features": lyr.featureCount(), "source": item["path"]})
+    out: dict[str, Any] = {"status": "ok", "layer_name": layers[0]["name"], "layer_id": layers[0]["id"], "layers": layers,
+                           "features_fetched": int(prep["_count"]), "license": OSM_LICENSE, "attribution": OSM_ATTRIBUTION}
+    if prep.get("_in_temp"):
+        out["storage_note"] = ("Saved in the system temp folder, which the system may empty: pass output_folder "
+                               "(a Read & Write Connected Folder) to keep the files with the project.")
+    return out
 
 
 def _search_stac_http(args: dict[str, Any], net_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -205,6 +357,23 @@ def _search_stac_http(args: dict[str, Any], net_config: dict[str, Any] | None = 
         "items": items_out,
         "load_hint": "Pass `/vsicurl/<asset_href>` to `add_data` to stream any COG band directly into QGIS without downloading the full scene.",
     }
+
+
+# Public STAC APIs that are asked without a question; any other address receives the search only after the user agreed
+KNOWN_STAC_HOSTS = frozenset({
+    "earth-search.aws.element84.com", "planetarycomputer.microsoft.com", "landsatlook.usgs.gov", "cmr.earthdata.nasa.gov",
+    "stac.dataspace.copernicus.eu", "catalogue.dataspace.copernicus.eu", "explorer.digitalearth.africa", "explorer.dea.ga.gov.au",
+})
+
+
+def _stac_notices(args: dict[str, Any]) -> list[Notice]:
+    url = str(args.get("stac_api_url") or "").strip()
+    if not url:
+        return []
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in KNOWN_STAC_HOSTS:
+        return []
+    return [Notice(f"The search (area, dates and collection) is sent to {url}, which is not one of the known public STAC catalogs.")]
 
 
 def _search_stac_catalog(args: dict[str, Any]) -> dict[str, Any]:
@@ -299,7 +468,9 @@ def register_open_geodata_tools(registry: ToolRegistry) -> None:
         name="fetch_osm_overpass",
         category="open_data",
         danger="write",
-        description="Fetch OpenStreetMap vector features (buildings, roads, waterways, landuse, POIs) inside a WGS84 bounding box via Overpass API and load onto the QGIS canvas.",
+        description=("Fetch OpenStreetMap vector features (buildings, roads, waterways, landuse, POIs, boundary relations) inside a WGS84 "
+                     "bounding box via Overpass API and load them onto the QGIS canvas: one layer per geometry type (points, lines, "
+                     "polygons), with the ODbL license in the layer metadata."),
         parameters={
             "type": "object",
             "properties": {
@@ -308,6 +479,7 @@ def register_open_geodata_tools(registry: ToolRegistry) -> None:
                 "tag_value": {"type": "string", "description": "Optional OSM tag value (e.g. 'residential', 'primary'); omit for all values."},
                 "layer_name": {"type": "string", "description": "Optional output layer name."},
                 "confirm_large_bbox": {"type": "boolean", "description": "Confirm query larger than 1.5 sq.deg."},
+                "output_folder": {"type": "string", "description": "Read & Write Connected Folder for the GeoJSON files (default: temp folder)."},
             },
             "required": ["bbox_wgs84", "tag_key"],
         },
@@ -328,6 +500,7 @@ def register_open_geodata_tools(registry: ToolRegistry) -> None:
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Max items (default 5)."},
             },
         },
+        notices=_stac_notices,
         handler=_search_stac_catalog,
     ))
     registry.register(ToolSpec(

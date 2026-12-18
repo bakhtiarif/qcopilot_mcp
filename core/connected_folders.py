@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -22,7 +23,7 @@ _SENSITIVE_FILENAMES = frozenset({
     ".env", ".env.local", ".env.production", ".env.development",
     ".netrc", "_netrc", ".pgpass", "pgpass.conf",
     "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json",
-    "qgis-auth.db",
+    "qgis-auth.db", "qgis.ini", "qgis3.ini", "qgis4.ini",  # the QGIS settings file can hold connection passwords
 })
 _SENSITIVE_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
 _SENSITIVE_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".azure", ".gcloud"})
@@ -33,9 +34,13 @@ def is_sensitive_path(path: str) -> str | None:
     clean = expand_clean_path(path)
     if not clean:
         return "Empty path."
+    if IS_WINDOWS and ":" in os.path.splitdrive(clean)[1]:
+        return "A ':' after the drive opens a hidden NTFS stream of a file, so such paths are not allowed."
     parts = [p.lower() for p in clean.replace("\\", "/").split("/") if p]
+    if IS_WINDOWS:  # Windows ignores dots and spaces at the end of a name: "id_rsa." opens id_rsa
+        parts = [p.rstrip(". ") or p for p in parts]
     base = parts[-1] if parts else ""
-    if base in _SENSITIVE_FILENAMES or base.startswith(".env."):
+    if base in _SENSITIVE_FILENAMES or base.startswith((".env.", "qgis-auth.db")):
         return f"Credential/environment file '{base}' is protected and never accessible to AI tools."
     _, ext = os.path.splitext(base)
     if ext.lower() in _SENSITIVE_EXTENSIONS:
@@ -65,9 +70,20 @@ def is_folder_too_broad(folder_path: str) -> bool:
     if tail in ("", "/", "\\"):
         return True
     home = expand_clean_path("~")
-    if home and norm_path_key(clean) == norm_path_key(home):
+    if home and is_subpath(home, clean):  # the home folder or a folder above it, such as C:\\Users
         return True
+    in_temp = is_subpath(clean, tempfile.gettempdir()) and norm_path_key(clean) != norm_path_key(tempfile.gettempdir())
+    for settings_dir in _settings_folders(home):
+        if is_subpath(clean, settings_dir) and not in_temp:
+            return True  # settings and saved passwords of every program, QGIS included
     return False
+
+
+def _settings_folders(home: str) -> list[str]:
+    if IS_WINDOWS:
+        found = [os.environ.get(k, "") for k in ("ProgramData", "APPDATA", "LOCALAPPDATA")]
+        return [expand_clean_path(d) for d in found + [os.path.join(home, "AppData")] if d]
+    return [os.path.join(home, d) for d in ("Library", ".config", ".local", ".mozilla")]
 
 
 def validate_candidate_folder(folder_path: str) -> str | None:

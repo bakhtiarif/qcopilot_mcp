@@ -17,6 +17,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sqlite3
 from typing import Any
 
@@ -74,6 +75,51 @@ COLORBREWER_PALETTES: dict[str, list[str]] = {
     "Paired": ["#a6cee3", "#1f78b4", "#b2df8a", "#33a02c", "#fb9a99", "#e31a1c", "#fdbf6f", "#ff7f00"],
     "Dark2": ["#1b9e77", "#d95f02", "#7570b3", "#e7298a", "#66a61e", "#e6ab02", "#a6761d", "#666666"],
 }
+
+
+DIVERGING_PALETTES = frozenset({"RdBu", "BrBG", "RdYlGn"})
+MAX_CATEGORIES = 24
+_NO_DATA_COLOR, _OTHER_COLOR = "#bdbdbd", "#e8e8e8"
+
+
+def _side_breaks(values: list[float], lo: float, hi: float, classes: int) -> list[float]:
+    """Quantile class limits from lo to hi for the values on one side of zero."""
+    inner = sorted({values[int(len(values) * i / classes)] for i in range(1, classes)} - {lo, hi}) if values else []
+    return [lo] + [b for b in inner if lo < b < hi] + [hi]
+
+
+def _diverging_ranges(field: str, vals: list[float], base_hex: list[str], classes: int, base_sym: Any) -> list[Any]:
+    """Classes below and above zero, with zero as a class limit: the light middle colours meet at 0."""
+    from qgis.core import QgsRendererRange
+
+    half = len(base_hex) // 2
+    n_neg = max(1, classes // 2)
+    n_pos = max(1, classes - n_neg)
+    neg = _side_breaks([v for v in vals if v < 0], vals[0], 0.0, n_neg)
+    pos = _side_breaks([v for v in vals if v > 0], 0.0, vals[-1], n_pos)
+    colors = _interp_colors(base_hex[:half], len(neg) - 1) + _interp_colors(base_hex[half + 1:], len(pos) - 1)
+    out = []
+    for i, (lower, upper) in enumerate(list(zip(neg, neg[1:])) + list(zip(pos, pos[1:]))):
+        sym = base_sym.clone()
+        sym.setColor(QColor(colors[i]))
+        out.append(QgsRendererRange(lower, upper, sym, f"{lower:,.2f} – {upper:,.2f}"))
+    return out
+
+
+def _with_no_data(renderer: Any, field: str, base_sym: Any, other_label: str = "") -> Any:
+    """The renderer as rules, plus "No data" for empty values and, if given, a rule for all other values."""
+    from qgis.core import QgsExpression, QgsRuleBasedRenderer
+
+    rules = QgsRuleBasedRenderer.convertFromRenderer(renderer)
+    root = rules.rootRule()
+    empty = base_sym.clone()
+    empty.setColor(QColor(_NO_DATA_COLOR))
+    root.appendChild(QgsRuleBasedRenderer.Rule(empty, 0, 0, f"{QgsExpression.quotedColumnRef(field)} IS NULL", "No data"))
+    if other_label:
+        other = base_sym.clone()
+        other.setColor(QColor(_OTHER_COLOR))
+        root.appendChild(QgsRuleBasedRenderer.Rule(other, 0, 0, "ELSE", other_label))
+    return rules
 
 
 def _interp_colors(hex_colors: list[str], n: int) -> list[str]:
@@ -166,7 +212,7 @@ def _plan_spatial_workflow(args: dict[str, Any], settings: SettingsStore | None 
     elif len(bboxes) == 1:
         crs_rec = recommend_projected_crs(*bboxes[0][1], purpose=purpose)
     else:
-        crs_rec = {"recommended_epsg": "EPSG:3857", "rationale": "No valid layer extent available yet."}
+        crs_rec = {"recommended_epsg": None, "rationale": "No valid layer extent available yet: use the UTM zone of the data."}
 
     eff = str((settings.effort_level if settings is not None else "") or "medium").strip().lower()
     max_tasks = get_task_batch_limit(eff)
@@ -264,7 +310,8 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
     if bool(args.get("add_geodesic_metrics", True)) and gtype in ("Polygon", "Line"):
         da = QgsDistanceArea()
         da.setSourceCrs(work.crs(), proj.transformContext())
-        da.setEllipsoid(proj.ellipsoid() or "WGS84")
+        # the ellipsoid of the data, not of the project: a project set to NONE would give planar areas, in degrees here
+        da.setEllipsoid(work.crs().ellipsoidAcronym() or "EPSG:7030")
         pr = work.dataProvider()
         ex_names = {f.name().lower() for f in work.fields()}
         to_add = []
@@ -278,8 +325,9 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
         if to_add:
             pr.addAttributes(to_add)
             work.updateFields()
-            ia = work.fields().indexFromName("area_ha")
-            il = work.fields().indexFromName(l_col)
+            # only the fields added here: an area_ha of the user's own is kept as it is
+            ia = work.fields().indexFromName("area_ha") if "area_ha" in added_flds else -1
+            il = work.fields().indexFromName(l_col) if l_col in added_flds else -1
             upd: dict[int, dict[int, float]] = {}
             for feat in work.getFeatures():
                 g = feat.geometry()
@@ -304,8 +352,10 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
     work.setName(str(args.get("output_name") or f"{lyr.name()}_clean").strip())
     add_layer_cartographic(proj, work)
     out_fc = int(work.featureCount())
+    warnings = [crs_rec["warning"]] if crs_rec.get("warning") else []
     return {
         "status": "ok",
+        **({"warnings": warnings} if warnings else {}),
         "output_layer": work.name(),
         "output_layer_id": work.id(),
         "crs": work.crs().authid(),
@@ -318,8 +368,14 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Numbers that name something rather than count it: IDs, codes, years
+_IDENTIFIER_RE = re.compile(
+    r"(?i)^(?:id|fid|gid|uid|oid|objectid|ogc_fid|no|nomor\w*|no_\w+|nr|kode\w*|kd_\w*|code\w*|\w*_(?:id|kode|kd|code)|"
+    r"tahun\w*|thn\w*|year\w*|\w*_(?:tahun|thn|year)|kodepos|zip\w*|postal\w*|nib|nik|nop)$")
+
+
 def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsSpatialIndex, QgsWkbTypes
+    from qgis.core import QgsGeometry, QgsProject, QgsSpatialIndex, QgsWkbTypes
 
     mode = str(args.get("mode") or "spatial_join").strip().lower()
     target_lyr = resolve_qgis_layer(str(args.get("target_layer") or ""))
@@ -340,12 +396,15 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
         zone_lyr = run_processing_safe("native:reprojectlayer", {"INPUT": target_lyr, "TARGET_CRS": target_lyr.crs(), "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
 
     req_f = [str(x).strip() for x in (args.get("fields") or []) if str(x).strip()]
-    num_f = [
+    exp_sum = {str(x).strip() for x in (args.get("sum_fields") or [])}
+    exp_wm = {str(x).strip() for x in (args.get("weighted_mean_fields") or [])}
+    candidates = [
         f.name() for f in join_lyr.fields()
         if f.isNumeric() and (not req_f or f.name() in req_f) and not (mode == "dissolve" and f.name() in (args.get("group_fields") or []))
     ]
-    exp_sum = {str(x).strip() for x in (args.get("sum_fields") or [])}
-    exp_wm = {str(x).strip() for x in (args.get("weighted_mean_fields") or [])}
+    # codes, IDs and years are numbers, but a sum of them means nothing
+    not_aggregated = [n for n in candidates if _IDENTIFIER_RE.match(n) and n not in exp_sum and n not in exp_wm]
+    num_f = [n for n in candidates if n not in not_aggregated]
 
     if exp_sum and not bool(args.get("force_raw_sum", False)):
         bad = [f for f in exp_sum if classify_field_aggregation(f) == "intensive"]
@@ -356,15 +415,14 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
             )
 
     ext_cols, int_cols = [], []
-    for fn in num_f[:20]:
+    for fn in num_f:
         if fn in exp_wm or (fn not in exp_sum and classify_field_aggregation(fn) == "intensive"):
             int_cols.append(fn)
         else:
             ext_cols.append(fn)
 
     xf = make_coord_transform(join_lyr.crs(), zone_lyr.crs(), proj) if join_lyr.crs() != zone_lyr.crs() else None
-    j_recs: list[tuple[int, Any, dict[str, float]]] = []
-    sp_idx = QgsSpatialIndex()
+    j_recs: list[tuple[Any, dict[str, float]]] = []
     for jf in join_lyr.getFeatures():
         jg = QgsGeometry(jf.geometry())
         if jg is None or jg.isEmpty():
@@ -378,12 +436,8 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
                 try:
                     vals[col] = float(rv)
                 except (TypeError, ValueError):
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 364)
-        rid = len(j_recs)
-        j_recs.append((rid, jg, vals))
-        bf = QgsFeature(rid)
-        bf.setGeometry(jg)
-        sp_idx.addFeature(bf)
+                    logging.getLogger("q_copilot_mcp").debug("Value of %s is not a number: %r", col, rv)
+        j_recs.append((jg, vals))
 
     pr = zone_lyr.dataProvider()
     ex_z = {f.name() for f in zone_lyr.fields()}
@@ -404,46 +458,57 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
         pr.addAttributes(new_qgs)
         zone_lyr.updateFields()
 
-    poly_both = (
-        QgsWkbTypes.geometryDisplayString(join_lyr.geometryType()) == "Polygon"
-        and QgsWkbTypes.geometryDisplayString(zone_lyr.geometryType()) == "Polygon"
-    )
-    upd: dict[int, dict[int, Any]] = {}
-    matched = 0
-
+    join_kind = QgsWkbTypes.geometryDisplayString(join_lyr.geometryType())
+    zones_are_areas = QgsWkbTypes.geometryDisplayString(zone_lyr.geometryType()) == "Polygon"
+    poly_both = join_kind == "Polygon" and zones_are_areas
+    apportion = arg_flag(args, "apportion_extensive_by_area", True)
+    zone_geoms: dict[int, Any] = {}
+    zone_index = QgsSpatialIndex()
     for zf in zone_lyr.getFeatures():
         zg = zf.geometry()
-        if zg is None or zg.isEmpty():
-            continue
-        hits: list[tuple[float, float, dict[str, float]]] = []
-        for cid in sp_idx.intersects(zg.boundingBox()):
-            _, jg, vals = j_recs[cid]
-            if predicate == "within":
-                if not jg.within(zg):
-                    continue
-                hits.append((max(1e-9, jg.area()) if poly_both else 1.0, 1.0, vals))
-            elif predicate == "contains":
-                if not zg.within(jg):
-                    continue
-                r = (zg.area() / jg.area()) if (poly_both and jg.area() > 0) else 1.0
-                hits.append((max(1e-9, zg.area()) if poly_both else 1.0, r, vals))
-            else:
-                if not zg.intersects(jg):
-                    continue
-                if poly_both:
-                    inter = zg.intersection(jg)
-                    ia = inter.area() if (inter is not None and not inter.isEmpty()) else 0.0
-                    if ia <= 1e-11:
-                        continue
-                    sa = jg.area()
-                    if predicate == "largest_overlap" and sa > 0 and (ia / sa) < 0.5:
-                        continue
-                    r = min(1.0, ia / sa) if (sa > 0 and bool(args.get("apportion_extensive_by_area", False))) else 1.0
-                    hits.append((ia, r, vals))
-                else:
-                    hits.append((1.0, 1.0, vals))
+        if zg is not None and not zg.isEmpty():
+            zone_geoms[zf.id()] = QgsGeometry(zg)
+            zone_index.addFeature(zf)
 
-        if hits:
+    # Every join object is shared out over the zones it falls in: by area or length, a point to one zone only
+    hits: dict[int, list[tuple[float, float, dict[str, float]]]] = {zid: [] for zid in zone_geoms}
+    outside = 0
+    for jg, vals in j_recs:
+        parts: list[tuple[int, float, float]] = []  # (zone, share of the object, weight for means)
+        for zid in sorted(zone_index.intersects(jg.boundingBox())):
+            zg = zone_geoms[zid]
+            if predicate == "within":
+                if jg.within(zg):
+                    parts.append((zid, 1.0, max(1e-9, jg.area()) if poly_both else 1.0))
+            elif predicate == "contains":
+                if zg.within(jg):
+                    parts.append((zid, (zg.area() / jg.area()) if (poly_both and jg.area() > 0) else 1.0,
+                                  max(1e-9, zg.area()) if poly_both else 1.0))
+            elif zg.intersects(jg):
+                if zones_are_areas and join_kind in ("Polygon", "Line"):
+                    inter = zg.intersection(jg)
+                    measure = 0.0 if inter is None or inter.isEmpty() else (inter.area() if join_kind == "Polygon" else inter.length())
+                    whole = jg.area() if join_kind == "Polygon" else jg.length()
+                    if measure <= 1e-9:
+                        continue  # only touches the border
+                    parts.append((zid, min(1.0, measure / whole) if whole > 0 else 1.0, measure))
+                else:
+                    parts.append((zid, 1.0, 1.0))
+        if parts and join_kind == "Point" and predicate != "contains":
+            parts = parts[:1]  # a point on the border between two zones belongs to one of them
+        if parts and predicate == "largest_overlap":
+            best = max(parts, key=lambda part: part[2])
+            parts = [(best[0], 1.0, best[2])]
+        if not parts:
+            outside += 1
+        for zid, share, weight in parts:
+            hits[zid].append((weight, share if apportion else 1.0, vals))
+
+    upd: dict[int, dict[int, Any]] = {}
+    matched = 0
+    out_totals = {c: 0.0 for c in ext_cols}
+    for zid, zone_hits in hits.items():
+        if zone_hits:
             matched += 1
         row_u: dict[int, Any] = {}
         for (sc, k, oc) in specs:
@@ -451,14 +516,20 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
             if fi < 0:
                 continue
             if k == "count":
-                row_u[fi] = len(hits)
+                row_u[fi] = len(zone_hits)
             elif k == "sum":
-                row_u[fi] = round(sum(v[sc] * r for (_, r, v) in hits if sc in v), 4) if hits else 0.0
+                total = sum(v[sc] * r for (_, r, v) in zone_hits if sc in v)
+                out_totals[sc] += total
+                row_u[fi] = round(total, 4)
             elif k == "wmean":
-                num = sum(v[sc] * w for (w, _, v) in hits if sc in v)
-                den = sum(w for (w, _, v) in hits if sc in v)
+                num = sum(v[sc] * w for (w, _, v) in zone_hits if sc in v)
+                den = sum(w for (w, _, v) in zone_hits if sc in v)
                 row_u[fi] = round(num / den, 4) if den > 0 else None
-        upd[zf.id()] = row_u
+        upd[zid] = row_u
+    totals_check = {}
+    for c in ext_cols:
+        given = sum(v[c] for (_, v) in j_recs if c in v)
+        totals_check[c] = {"input": round(given, 4), "output": round(out_totals[c], 4), "difference": round(out_totals[c] - given, 4)}
 
     if upd:
         pr.changeAttributeValues(upd)
@@ -471,9 +542,14 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
         "output_layer_id": zone_lyr.id(),
         "zones_total": int(zone_lyr.featureCount()),
         "zones_matched": matched,
-        "boundary_touches_excluded": poly_both,
+        "boundary_touches_excluded": zones_are_areas and join_kind in ("Polygon", "Line"),
+        "shared_by": ("area" if join_kind == "Polygon" else "length" if join_kind == "Line" else "one zone per point") if apportion else "none",
         "extensive_sum_fields": [oc for (_, k, oc) in specs if k == "sum"],
         "intensive_area_weighted_mean_fields": [oc for (_, k, oc) in specs if k == "wmean"],
+        "fields_not_aggregated": not_aggregated,
+        "totals_check": totals_check,
+        "join_features_outside_all_zones": outside,
+        "note": "totals_check compares each summed field before and after; a difference comes from objects outside every zone.",
     }
 
 
@@ -512,19 +588,26 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
     n_cls = max(3, min(9, int(args.get("classes") or 5)))
     pal_req = str(args.get("palette") or "auto").strip()
 
+    notes: list[str] = []
+    nulls = 0
     if fld.isNumeric() and scheme != "categorized":
         vals = []
         for r_i, feat in enumerate(lyr.getFeatures(req_attr)):
             if (r_i & 1023) == 0 and is_run_cancelled():
                 return tool_error("Symbology classification cancelled by user.", code="CANCELLED")
             v = clean_attr_value(feat[idx_f])
-            if v is not None:
-                try:
-                    fv = float(v)
-                    if math.isfinite(fv):
-                        vals.append(fv)
-                except (TypeError, ValueError):
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 503)
+            if v is None:
+                nulls += 1
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                nulls += 1
+                continue
+            if math.isfinite(fv):
+                vals.append(fv)
+            else:
+                nulls += 1
         if not vals:
             return tool_error(f"Numeric field '{field}' has no finite values.")
         vals.sort()
@@ -537,20 +620,27 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
         eff_n = min(n_cls, max(2, len(set(vals))))
         colors = _interp_colors(base_hex, eff_n)
 
-        rend = QgsGraduatedSymbolRenderer(field)
-        rend.setClassificationMethod(
-            QgsClassificationQuantile() if method == "quantile"
-            else (QgsClassificationEqualInterval() if method == "equal_interval" else QgsClassificationJenks())
-        )
-        rend.setSourceSymbol(base_sym.clone())
-        rend.updateClasses(lyr, eff_n)
-        for i, rng in enumerate(rend.ranges()):
-            if i < len(colors):
-                s = rng.symbol().clone()
-                s.setColor(QColor(colors[i]))
-                rend.updateRangeSymbol(i, s)
-            rend.updateRangeLabel(i, f"{rng.lowerValue():,.2f} – {rng.upperValue():,.2f}")
-        lyr.setRenderer(rend)
+        if pal in DIVERGING_PALETTES and vals[0] < 0.0 < vals[-1]:
+            method = "diverging_at_zero"
+            rend = QgsGraduatedSymbolRenderer(field, _diverging_ranges(field, vals, base_hex, eff_n, base_sym))
+            notes.append("Classes meet at 0, so the light middle colours of the diverging palette are at zero.")
+        else:
+            rend = QgsGraduatedSymbolRenderer(field)
+            rend.setClassificationMethod(
+                QgsClassificationQuantile() if method == "quantile"
+                else (QgsClassificationEqualInterval() if method == "equal_interval" else QgsClassificationJenks())
+            )
+            rend.setSourceSymbol(base_sym.clone())
+            rend.updateClasses(lyr, eff_n)
+            for i, rng in enumerate(rend.ranges()):
+                if i < len(colors):
+                    s = rng.symbol().clone()
+                    s.setColor(QColor(colors[i]))
+                    rend.updateRangeSymbol(i, s)
+                rend.updateRangeLabel(i, f"{rng.lowerValue():,.2f} – {rng.upperValue():,.2f}")
+        lyr.setRenderer(_with_no_data(rend, field, base_sym) if nulls else rend)
+        if nulls:
+            notes.append(f"{nulls} feature(s) without a value are drawn grey as 'No data'.")
     else:
         method = "categorized"
         pal = pal_req if pal_req in COLORBREWER_PALETTES else "Set2"
@@ -560,17 +650,24 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
             if (r_i & 1023) == 0 and is_run_cancelled():
                 return tool_error("Symbology classification cancelled by user.", code="CANCELLED")
             v = clean_attr_value(feat[idx_f])
-            if v is not None and str(v) not in seen:
+            if v is None:
+                nulls += 1
+            elif str(v) not in seen:
                 seen.add(str(v))
                 uniq.append(v)
-                if len(uniq) >= 24:
-                    break
         cats = []
-        for i, v in enumerate(uniq):
+        for i, v in enumerate(uniq[:MAX_CATEGORIES]):
             s = base_sym.clone()
             s.setColor(QColor(base_hex[i % len(base_hex)]))
             cats.append(QgsRendererCategory(v, s, str(v)))
-        lyr.setRenderer(QgsCategorizedSymbolRenderer(field, cats))
+        rest = len(uniq) - len(cats)
+        other = "Other values" if rest > 0 else ""
+        rend = QgsCategorizedSymbolRenderer(field, cats)
+        lyr.setRenderer(_with_no_data(rend, field, base_sym, other) if (nulls or rest) else rend)
+        if rest:
+            notes.append(f"{len(uniq)} different values: the first {len(cats)} have their own colour, the other {rest} are drawn as 'Other values'.")
+        if nulls:
+            notes.append(f"{nulls} feature(s) without a value are drawn grey as 'No data'.")
 
     lbl_f = str(args.get("label_field") or "").strip()
     if lbl_f and lyr.fields().indexFromName(lbl_f) >= 0:
@@ -590,8 +687,9 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
         lyr.setLabelsEnabled(True)
 
     lyr.triggerRepaint()
-    z_notes = enforce_cartographic_z_order()
-    return {
+    # the user's own layer order is kept unless the agent was asked to put points over lines over polygons
+    z_notes = enforce_cartographic_z_order() if arg_flag(args, "reorder_layers") else []
+    out = {
         "status": "ok",
         "layer": lyr.name(),
         "field": field,
@@ -600,6 +698,9 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
         "z_order_adjustments": z_notes,
         "symbolic_cartographic_audit": inspect_cartographic_state(),
     }
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 def _geometry_sample(layer: Any) -> dict[str, int]:
@@ -631,7 +732,12 @@ def _embed_style_and_metadata(layer: Any, gpkg_path: str, table: str, quality: d
     try:
         if layer.renderer() is not None:
             stored.setRenderer(layer.renderer().clone())
-        done["embedded_qml_and_ogc_sld"] = not stored.saveStyleToDatabase(table, "Default Q-Copilot MCP Style (QML + OGC SLD)", True, "")
+        style_name = "Default Q-Copilot MCP Style (QML + OGC SLD)"
+        if hasattr(stored, "saveStyleToDatabaseV2"):  # saveStyleToDatabase is deprecated in QGIS 4
+            _results, style_error = stored.saveStyleToDatabaseV2(table, style_name, True, "")
+        else:
+            style_error = stored.saveStyleToDatabase(table, style_name, True, "")
+        done["embedded_qml_and_ogc_sld"] = not style_error
         metadata = QgsLayerMetadata()
         metadata.setTitle(layer.name())
         metadata.setAbstract(
@@ -811,7 +917,9 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
         name="spatial_aggregate_smart",
         category="spatial_harness",
         danger="write",
-        description="Anti-MAUP Spatial Join or Dissolve macro-tool: enforces OGC DE-9IM predicates (excluding zero-area boundary touches) and computes SUM for extensive counts plus true area-weighted means for intensive rates/densities.",
+        description=("Anti-MAUP Spatial Join or Dissolve macro-tool: shares each object out over the zones it falls in (polygons by area, "
+                     "lines by length, a point to one zone; boundary touches excluded), sums extensive counts and gives area-weighted means "
+                     "of intensive rates/densities. IDs, codes and years are not summed. `totals_check` compares each total before and after."),
         parameters={
             "type": "object",
             "properties": {
@@ -819,11 +927,12 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
                 "target_layer": {"type": "string", "description": "Target zone layer (or layer to dissolve)."},
                 "join_layer": {"type": "string", "description": "Join source layer when mode='spatial_join'."},
                 "group_fields": {"type": "array", "items": {"type": "string"}, "description": "Group columns when mode='dissolve'."},
-                "predicate": {"type": "string", "enum": ["intersects", "within", "contains", "largest_overlap"], "description": "Spatial predicate."},
+                "predicate": {"type": "string", "enum": ["intersects", "within", "contains", "largest_overlap"],
+                              "description": "Spatial predicate; largest_overlap gives each object whole to the zone it overlaps most."},
                 "fields": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of numeric fields."},
                 "sum_fields": {"type": "array", "items": {"type": "string"}, "description": "Explicit extensive fields to SUM."},
                 "weighted_mean_fields": {"type": "array", "items": {"type": "string"}, "description": "Explicit intensive fields for area-weighted mean."},
-                "apportion_extensive_by_area": {"type": "boolean", "description": "Apportion extensive counts by intersection area ratio."},
+                "apportion_extensive_by_area": {"type": "boolean", "description": "Share extensive values by the part of each object in a zone (default true); false counts the whole value in every zone it touches."},
                 "force_raw_sum": {"type": "boolean", "description": "SUM the `sum_fields` even when a name looks like a rate or density. Only after checking with the user that it is a count."},
                 "output_name": {"type": "string", "description": "Optional output layer name."},
             },
@@ -835,7 +944,9 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
         name="apply_cartographic_theme",
         category="spatial_harness",
         danger="write",
-        description="Perceptual Cartography Compiler: applies skewness-aware Jenks, Quantile, or Categorized classification with ColorBrewer 2.0 colorblind-safe palettes, optional halo labels, Point->Line->Polygon->Raster z-order, and Symbolic Cartographic Audit.",
+        description=("Perceptual Cartography Compiler: applies skewness-aware Jenks, Quantile, or Categorized classification with ColorBrewer 2.0 "
+                     "colorblind-safe palettes (diverging palettes centred on 0), 'No data' and 'Other values' classes so every feature is drawn, "
+                     "optional halo labels, optional Point->Line->Polygon->Raster z-order, and Symbolic Cartographic Audit."),
         parameters={
             "type": "object",
             "properties": {
@@ -845,6 +956,7 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
                 "palette": {"type": "string", "enum": ["auto", "YlGnBu", "YlOrRd", "Blues", "Greens", "Viridis", "RdBu", "BrBG", "RdYlGn", "Set2", "Paired", "Dark2"], "description": "ColorBrewer 2.0 palette."},
                 "classes": {"type": "integer", "minimum": 3, "maximum": 9, "description": "Number of classes (default 5)."},
                 "invert_palette": {"type": "boolean", "description": "Invert ramp direction."},
+                "reorder_layers": {"type": "boolean", "description": "Also move layers to Points over Lines over Polygons over Rasters (default false: the user's order is kept)."},
                 "label_field": {"type": "string", "description": "Optional label attribute with halo buffer."},
             },
             "required": ["layer", "field"],

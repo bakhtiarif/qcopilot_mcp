@@ -42,59 +42,151 @@ _DEFAULT_DB_PORTS = {"postgres": 5432, "mssql": 1433, "oracle": 1521}
 
 SQL_MUTATING_KEYWORDS_RE = re.compile(
     r"(?i)\b("
-    r"INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE|REPLACE|"
-    r"EXEC|EXECUTE|CALL|VACUUM|ATTACH|DETACH|COPY|"
+    r"INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE|REPLACE|UPSERT|"
+    r"EXEC|EXECUTE|CALL|VACUUM|ATTACH|DETACH|COPY|ANALYZE|REINDEX|CLUSTER|LOCK|"
     r"OPENROWSET|OPENQUERY|OPENDATASOURCE|BULK|"
     r"UTL_HTTP|UTL_FILE|UTL_TCP|DBMS_SCHEDULER|DBMS_SQL"
     r")\b"
 )
+# A word that is also a statement, but fine as a function: replace('a', 'b'). Checked as a statement only.
+_FUNCTION_TOO = frozenset({"REPLACE"})
+# Functions that write, read files of the server, stop sessions or run a second query given as text
+_DANGEROUS_FUNCTION_RE = re.compile(
+    r"(?i)\b("
+    r"load_extension|writefile|readfile|edit|fts3_tokenizer|"  # SQLite
+    r"Drop(?:Geo)?Table|Rename(?:Table|Column)|AddGeometryColumn|RecoverGeometryColumn|DiscardGeometryColumn|"
+    r"CreateSpatialIndex|DisableSpatialIndex|CreateMbrCache|InitSpatialMetadata\w*|UpdateLayerStatistics|"
+    r"(?:Import|Export)\w+|BlobToFile|gpkg(?:Add|Create|Insert)\w*|ElementaryGeometries|DropVirtualGeometry|"  # SpatiaLite / GeoPackage
+    r"pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|"
+    r"pg_rotate_logfile|pg_sleep\w*|pg_advisory\w*|pg_switch_wal|pg_promote|pg_create\w*|pg_drop\w*|pg_logical\w*|"
+    r"lo_\w+|dblink\w*|setval|nextval|set_config|query_to_xml\w*|query_to_xmlschema|cursor_to_xml\w*|"  # PostgreSQL
+    r"xp_\w+|sp_\w+|"  # SQL Server
+    r"DBMS_\w+|UTL_\w+|SYS\.\w+"  # Oracle
+    r")\s*\("
+)
+_STATEMENT_START_RE = re.compile(r"(?i)^(SELECT|WITH|EXPLAIN|SHOW|PRAGMA\s+table_info)\b")
 _SELECT_INTO_RE = re.compile(r"(?is)\bSELECT\b[\s\S]+?\bINTO\b\s+[A-Za-z0-9_\[\]\"\.#]+")
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def mask_sql(sql: str) -> tuple[str, str]:
+    """(the SQL with comments removed and every literal or quoted name replaced, problem). Read left to right as
+    the database does, so that '--' or '/*' inside a text cannot hide the rest of the statement."""
+    text = str(sql or "")
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("--", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            out.append(" ")
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                return "", "The SQL has a comment that is never closed."
+            i = end + 2
+            out.append(" ")
+        elif c == "'":
+            backslash = i > 0 and text[i - 1] in "eE" and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_"))
+            j = i + 1
+            while True:
+                if j >= n:
+                    return "", "The SQL has a text in quotes that is never closed."
+                if backslash and text[j] == "\\":
+                    j += 2
+                elif text[j] == "'":
+                    if text.startswith("''", j):
+                        j += 2
+                    else:
+                        break
+                else:
+                    j += 1
+            out.append("''")
+            i = j + 1
+        elif c in '"`[':
+            close = {'"': '"', "`": "`", "[": "]"}[c]
+            j = i + 1
+            while True:
+                end = text.find(close, j)
+                if end < 0:
+                    return "", "The SQL has a quoted name that is never closed."
+                if close == '"' and text.startswith('""', end):
+                    j = end + 2
+                    continue
+                break
+            out.append(' "q" ')
+            i = end + 1
+        elif c == "$" and (m := _DOLLAR_TAG_RE.match(text, i)) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = text.find(m.group(0), m.end())
+            if end < 0:
+                return "", "The SQL has a $$ text that is never closed."
+            out.append("''")
+            i = end + len(m.group(0))
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), ""
+
+
+def _danger_in(masked: str) -> str:
+    for hit in SQL_MUTATING_KEYWORDS_RE.finditer(masked):
+        word = hit.group(1).upper()
+        if word in _FUNCTION_TOO and re.match(r"\s*\(", masked[hit.end():]):
+            continue
+        return f"Mutating or external-access SQL keyword `{word}` is strictly blocked on Read-Only connections."
+    hit = _DANGEROUS_FUNCTION_RE.search(masked)
+    if hit:
+        return f"The function `{hit.group(1)}` can change data or reach files on the server, so it is blocked in read-only SQL."
+    if _SELECT_INTO_RE.search(masked):
+        return "`SELECT ... INTO <table>` creates a new table in T-SQL/PostgreSQL and is blocked on Read-Only connections."
+    return ""
 
 
 def is_readonly_sql_safe(sql: str) -> tuple[bool, str]:
     """
     Cross-dialect static Read-Only SQL validator for PostgreSQL, MS SQL Server (T-SQL),
-    Oracle (PL/SQL), and SpatiaLite/GeoPackage.
+    Oracle (PL/SQL), and SpatiaLite/GeoPackage. Only a second line of defence: queries that pass it run
+    on a read-only opened file or, in PostgreSQL, as a subquery (see `readonly_sql_for`).
     """
-    no_block = re.sub(r"/\*.*?\*/", " ", str(sql or ""), flags=re.DOTALL)
-    no_line = re.sub(r"--[^\r\n]*", " ", no_block)
-    stripped_strings = re.sub(r"'(?:''|[^'])*'", "''", no_line).strip()
-    if not stripped_strings:
+    masked, problem = mask_sql(sql)
+    if problem:
+        return (False, problem)
+    statements = [s.strip() for s in masked.split(";") if s.strip()]
+    if not statements:
         return (False, "SQL query cannot be empty.")
-
-    statements = [s.strip() for s in stripped_strings.split(";") if s.strip()]
     if len(statements) > 1:
         return (False, "Multi-statement SQL (`;`) is blocked in Read-Only queries; send a single SELECT/WITH/EXPLAIN query.")
-
     stmt = statements[0]
-    if not re.match(r"(?i)^(SELECT|WITH|EXPLAIN|SHOW|PRAGMA\s+table_info)\b", stmt):
+    if not _STATEMENT_START_RE.match(stmt):
         return (False, "Only read-only `SELECT`, `WITH ... SELECT`, or `EXPLAIN` queries are permitted on Read-Only connections.")
+    danger = _danger_in(stmt)
+    return (False, danger) if danger else (True, "")
 
-    hit = SQL_MUTATING_KEYWORDS_RE.search(stmt)
-    if hit:
-        return (False, f"Mutating or external-access SQL keyword `{hit.group(1).upper()}` is strictly blocked on Read-Only connections.")
 
-    if _SELECT_INTO_RE.search(stmt):
-        return (False, "`SELECT ... INTO <table>` creates a new table in T-SQL/PostgreSQL and is blocked on Read-Only connections.")
-
-    return (True, "")
+def readonly_sql_for(provider: str, sql: str) -> str:
+    """The query as it is sent for reading. PostgreSQL refuses INSERT, UPDATE and DELETE inside a subquery, also in a
+    WITH, so a statement the filter missed fails there instead of changing data."""
+    text = str(sql or "").strip()
+    masked, _problem = mask_sql(text)
+    if provider == "postgres" and re.match(r"(?i)^\s*(SELECT|WITH)\b", masked):
+        body = text.rstrip().rstrip(";") if masked.rstrip().endswith(";") else text
+        return "\n".join(("SELECT * FROM (", body, ") AS q_copilot_read"))  # the query text itself is unchanged
+    return text
 
 
 def is_where_filter_safe(where_clause: str) -> tuple[bool, str]:
     """Static read-only validator for SQL WHERE pushdown predicates without dynamic SELECT construction."""
-    no_block = re.sub(r"/\*.*?\*/", " ", str(where_clause or ""), flags=re.DOTALL)
-    no_line = re.sub(r"--[^\r\n]*", " ", no_block)
-    cleaned = re.sub(r"'(?:''|[^'])*'", "''", no_line).strip()
+    masked, problem = mask_sql(where_clause)
+    if problem:
+        return (False, problem)
+    cleaned = masked.strip()
     if not cleaned:
         return (True, "")
     if ";" in cleaned:
         return (False, "Semicolons (`;`) are blocked in WHERE filters.")
-    hit = SQL_MUTATING_KEYWORDS_RE.search(cleaned)
-    if hit:
-        return (False, f"Keyword `{hit.group(1).upper()}` is blocked in Read-Only WHERE filters.")
-    if _SELECT_INTO_RE.search(cleaned):
-        return (False, "`SELECT ... INTO` is blocked in Read-Only WHERE filters.")
-    return (True, "")
+    danger = _danger_in(cleaned)
+    return (False, f"Blocked in Read-Only WHERE filters: {danger}") if danger else (True, "")
 
 
 def check_tcp_host_reachable(host: str, port: int, timeout_sec: float = 2.5) -> tuple[bool, str]:
@@ -462,6 +554,19 @@ def _canvas_wgs84_bbox() -> tuple[float, float, float, float] | None:
         return None
 
 
+def _unknown_columns(layer: Any, where_filter: str) -> list[str]:
+    """Columns a filter names that the layer lacks. A filter in the database's own SQL dialect, which QGIS cannot parse,
+    is left to the database."""
+    from qgis.core import QgsExpression, QgsFeatureRequest
+
+    expr = QgsExpression(where_filter)
+    if expr.hasParserError():
+        return []
+    names = {name.lower() for name in layer.fields().names()}
+    return sorted(col for col in expr.referencedColumns()
+                  if col and col != QgsFeatureRequest.ALL_ATTRIBUTES and col.lower() not in names)
+
+
 def _load_connection_layer(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     from qgis.core import QgsDataSourceUri, QgsProject, QgsRasterLayer, QgsVectorLayer
 
@@ -487,18 +592,23 @@ def _load_connection_layer(args: dict[str, Any], settings: SettingsStore) -> dic
         if not target_item:
             return tool_error("Specify `layer_or_table` (call `connection_inspect_catalog` first to see available tables).")
         try:
-            conn = _open_db_connection(entry)
-            uri_str = conn.tableUri(schema, target_item)
             if where_filter:
                 ok_sql, sql_err = is_where_filter_safe(where_filter)
                 if not ok_sql:
                     return tool_error(f"Unsafe WHERE filter blocked: {sql_err}")
-                ds = QgsDataSourceUri(uri_str)
-                ds.setSql(where_filter)
-                uri_str = ds.uri(False)
-            lyr = QgsVectorLayer(uri_str, display_name, prov)
+            conn = _open_db_connection(entry)
+            lyr = QgsVectorLayer(conn.tableUri(schema, target_item), display_name, prov)
         except Exception as exc:
             return tool_error(f"Failed loading database table '{target_item}': {redact_connection_uri(str(exc))}")
+        # the filter is set on the loaded layer: GeoPackage and SpatiaLite URIs (path|layername=...) have no SQL part.
+        # OGR accepts a filter on a column that does not exist and simply returns nothing, so the columns are checked first.
+        unknown = _unknown_columns(lyr, where_filter) if where_filter and lyr.isValid() else []
+        if unknown:
+            return tool_error(f"The filter names column(s) that '{target_item}' does not have: {', '.join(unknown)}.", code="BAD_FILTER",
+                              suggestion=f"Columns: {', '.join(lyr.fields().names()[:40])}.")
+        if where_filter and lyr.isValid() and not lyr.setSubsetString(where_filter):
+            return tool_error(f"The filter could not be applied to '{target_item}': {where_filter}", code="BAD_FILTER",
+                              suggestion="Check the column names with connection_inspect_catalog; quote names with double quotes.")
 
     elif prov == "xyz":
         ds = QgsDataSourceUri()
@@ -713,6 +823,72 @@ def _export_to_connection(args: dict[str, Any], entry: BrowserConnectionEntry) -
         raise ExportError(f"Database export failed: {redact_connection_uri(str(exc))}") from exc
 
 
+def database_file(entry: BrowserConnectionEntry, conn: Any) -> str:
+    """The GeoPackage or SpatiaLite file of a connection, or '' for a database server."""
+    if entry.provider not in ("ogr", "spatialite"):
+        return ""
+    from qgis.core import QgsDataSourceUri, QgsProviderRegistry
+
+    uri = str(conn.uri() or "")
+    path = str((QgsProviderRegistry.instance().decodeUri(entry.provider, uri) or {}).get("path") or "")
+    if not path:
+        path = QgsDataSourceUri(uri).database() or uri.split("|", 1)[0]
+    return path.strip()
+
+
+def query_read_only_file(path: str, sql: str, limit: int) -> tuple[list[str], list[list[Any]]]:
+    """(columns, rows) of a query on a GeoPackage or SpatiaLite file that GDAL opened read-only. The spatial
+    SQL functions of GDAL and SpatiaLite stay available; anything that writes fails with an error."""
+    from osgeo import gdal
+
+    with _GdalErrors() as errors:
+        data = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY)
+        if data is None:
+            raise RuntimeError(f"Could not open {path} read-only: {errors() or 'unknown GDAL error'}")
+        result = data.ExecuteSQL(sql)
+        problem = errors()
+        try:
+            if problem:
+                raise RuntimeError(problem)
+            if result is None:
+                return [], []
+            definition = result.GetLayerDefn()
+            cols = [definition.GetFieldDefn(i).GetName() for i in range(definition.GetFieldCount())]
+            has_geometry = definition.GetGeomFieldCount() > 0
+            if has_geometry:
+                cols.append(definition.GetGeomFieldDefn(0).GetName() or "geometry")
+            rows: list[list[Any]] = []
+            for feature in result:
+                row = [feature.GetField(i) for i in range(len(cols) - has_geometry)]
+                if has_geometry:
+                    geometry = feature.GetGeometryRef()
+                    row.append(geometry.ExportToWkt()[:500] if geometry is not None else None)
+                rows.append(row)
+                if len(rows) >= limit:
+                    break
+            return cols, rows
+        finally:
+            if result is not None:
+                data.ReleaseResultSet(result)
+            data = None
+
+
+class _GdalErrors:
+    """Collects GDAL error messages instead of printing them, without switching GDAL to exceptions for all of QGIS."""
+
+    def __enter__(self):
+        from osgeo import gdal
+
+        self._messages: list[str] = []
+        gdal.PushErrorHandler(lambda level, _no, msg: self._messages.append(msg) if level >= gdal.CE_Failure else None)
+        return lambda: "; ".join(self._messages)
+
+    def __exit__(self, *_exc: Any) -> None:
+        from osgeo import gdal
+
+        gdal.PopErrorHandler()
+
+
 def _query_or_write_connection(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     action = str(args.get("action") or "sql_query").strip().lower()
     need_write = action == "export_layer"
@@ -745,8 +921,15 @@ def _query_or_write_connection(args: dict[str, Any], settings: SettingsStore) ->
             )
 
         limit = max(1, min(500, int(args.get("limit") or 100)))
+        mutating = arg_flag(args, "allow_mutation")
         try:
             conn = _open_db_connection(entry)
+            if not mutating:
+                path = database_file(entry, conn)
+                if path:  # the file itself is opened read-only: a write the filter missed fails in SQLite
+                    cols, rows = query_read_only_file(path, sql, limit)
+                    return {"status": "ok", "connection": entry.name, "columns": cols, "returned_rows": len(rows), "rows": rows}
+                sql = readonly_sql_for(entry.provider, sql)
             res = conn.execSql(sql) if hasattr(conn, "execSql") else None
             if res is not None:
                 cols = list(res.columns() or [])

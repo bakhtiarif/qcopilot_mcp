@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover - very old QGIS
 from ..core import client_setup
 from ..core.compat import get_plugin_metadata, qt_enum
 from ..core.settings import SettingsStore
+from ..core.tool_registry import CORE_MCP_TOOLS
 from .mcp_dialog import PERMISSION_MODES
 from .theme import ThemePalette, build_dock_stylesheet, detect_qgis_theme, make_vector_icon
 
@@ -244,6 +245,16 @@ class McpDockPanel(_BaseDock):
                                  "uses files outside your folders, loses unsaved work or runs code")
         self._cb_perm.currentIndexChanged.connect(self._on_perm_changed)
         grid.addWidget(self._cb_perm, 2, 1, 1, 2)
+        grid.addWidget(QLabel("Tools", root), 3, 0)
+        self._cb_tools = QComboBox(root)
+        self._cb_tools.addItem("All tools", "all")
+        self._cb_tools.addItem(f"Core tools ({len(CORE_MCP_TOOLS)}): shorter list", "core")
+        self._cb_tools.setToolTip("Core tools: a shorter tool list for agents that load every tool at the start, which saves "
+                                  "their context. Other tools still run when an agent names them. Agents read the list when "
+                                  "they connect: reconnect an agent after changing this.")
+        self._cb_tools.setCurrentIndex(max(0, self._cb_tools.findData(self._settings.tool_set)))
+        self._cb_tools.currentIndexChanged.connect(self._on_tools_changed)
+        grid.addWidget(self._cb_tools, 3, 1, 1, 2)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
 
@@ -426,6 +437,11 @@ class McpDockPanel(_BaseDock):
         self.add_activity(msg if ok else f"⚠ {msg}")
         self.server_toggled.emit(bool(checked) and ok)
         self.refresh()
+
+    def _on_tools_changed(self, _idx: int) -> None:
+        choice = str(self._cb_tools.currentData() or "all")
+        self._settings.tool_set = choice
+        self.add_activity(f"Tool list: {'core tools' if choice == 'core' else 'all tools'}. Reconnect agents to load it.")
 
     def _on_perm_changed(self, _idx: int) -> None:
         mode = str(self._cb_perm.currentData() or "careful")

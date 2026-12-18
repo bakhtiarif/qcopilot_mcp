@@ -288,12 +288,39 @@ def _list_layouts(_args: dict[str, Any]) -> dict[str, Any]:
     return {"count": len(names), "layouts": names}
 
 
+def _north_arrow_svg() -> str:
+    """A north arrow from the SVG library that comes with QGIS ('' when none is installed)."""
+    from qgis.core import QgsApplication
+
+    for folder in QgsApplication.svgPaths():
+        arrows = os.path.join(folder, "arrows")
+        if os.path.isdir(arrows):
+            names = sorted(n for n in os.listdir(arrows) if n.lower().startswith("northarrow") and n.lower().endswith(".svg"))
+            if names:
+                return os.path.join(arrows, "NorthArrow_02.svg" if "NorthArrow_02.svg" in names else names[0])
+    return ""
+
+
+def _map_sources(proj: Any) -> list[str]:
+    """Rights / attribution text of the layers that are shown, each once."""
+    seen: list[str] = []
+    for layer in proj.layerTreeRoot().checkedLayers():
+        for text in list(layer.metadata().rights()) or []:
+            text = str(text).strip()
+            if text and text not in seen:
+                seen.append(text)
+    return seen
+
+
 def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
+    import datetime
+
     import qgis.utils
     from qgis.core import (
         QgsLayoutItemLabel,
         QgsLayoutItemLegend,
         QgsLayoutItemMap,
+        QgsLayoutItemPicture,
         QgsLayoutItemScaleBar,
         QgsLayoutPoint,
         QgsLayoutSize,
@@ -366,7 +393,12 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
         legend = QgsLayoutItemLegend(layout)
         legend.setTitle(str(args.get("legend_title") or "Legend"))
         legend.setLinkedMap(map_item)
-        legend.setAutoUpdateModel(True)
+        if hasattr(legend, "setSyncMode"):  # QGIS 4: setAutoUpdateModel is deprecated
+            from qgis.core import Qgis
+
+            legend.setSyncMode(Qgis.LegendSyncMode.AllProjectLayers)
+        else:
+            legend.setAutoUpdateModel(True)
         leg_x = 16 + map_w if orientation == "landscape" else 12
         leg_y = 20 if orientation == "landscape" else 24 + map_h
         legend.attemptMove(QgsLayoutPoint(leg_x, leg_y, mm_unit))
@@ -381,12 +413,44 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
         sb.attemptMove(QgsLayoutPoint(14, 18 + map_h - 12, mm_unit))
         layout.addLayoutItem(sb)
 
+    # 5. North arrow in the top right corner of the map, turning with the map
+    arrow_svg = _north_arrow_svg() if arg_flag(args, "include_north_arrow", True) else ""
+    if arrow_svg:
+        arrow = QgsLayoutItemPicture(layout)
+        arrow.setPicturePath(arrow_svg)
+        arrow.setLinkedMap(map_item)
+        arrow.setNorthMode(QgsLayoutItemPicture.NorthMode.GridNorth)
+        arrow.attemptResize(QgsLayoutSize(12, 16, mm_unit))
+        arrow.attemptMove(QgsLayoutPoint(12 + map_w - 16, 24, mm_unit))
+        layout.addLayoutItem(arrow)
+
+    # 6. Source, date and CRS under the map
+    source_note = ""
+    credits = ""
+    if arg_flag(args, "include_credits", True):
+        sources = [str(args["source_text"]).strip()] if str(args.get("source_text") or "").strip() else _map_sources(proj)
+        crs = map_item.crs() if map_item.crs().isValid() else proj.crs()
+        parts = [f"Source: {'; '.join(sources)}"] if sources else []
+        parts += [f"CRS: {crs.authid()} ({crs.description()})" if crs.isValid() else "CRS: not set",
+                  f"Date: {datetime.date.today().isoformat()}"]
+        credits = " · ".join(parts)
+        label = QgsLayoutItemLabel(layout)
+        label.setText(credits)
+        label.attemptResize(QgsLayoutSize(map_w, 6, mm_unit))
+        label.attemptMove(QgsLayoutPoint(12, ph - 9, mm_unit))
+        layout.addLayoutItem(label)
+        if not sources:
+            source_note = "No layer records its data source (layer metadata rights): pass source_text to name it on the map."
+
     if replace:
         mgr.removeLayout(existing)  # only now that the new one is complete
     mgr.addLayout(layout)
-    out = {"status": "ok", "layout_name": name, "paper_size": paper, "orientation": orientation}
+    out = {"status": "ok", "layout_name": name, "paper_size": paper, "orientation": orientation,
+           "north_arrow": bool(arrow_svg), "credits": credits}
     if name != wanted:
         out["note"] = f"The existing layout '{wanted}' was kept; the new one is '{name}'."
+    if source_note:
+        out["source_note"] = source_note
     return out
 
 
@@ -531,6 +595,9 @@ def register_cartography_layout_tools(registry: ToolRegistry) -> None:
                 "include_legend": {"type": "boolean", "description": "Include linked map legend (default true)."},
                 "legend_title": {"type": "string", "description": "Legend heading (default 'Legend')."},
                 "include_scalebar": {"type": "boolean", "description": "Include linked scale bar (default true)."},
+                "include_north_arrow": {"type": "boolean", "description": "Include a north arrow that turns with the map (default true)."},
+                "include_credits": {"type": "boolean", "description": "Write the data source, the date and the map CRS under the map (default true)."},
+                "source_text": {"type": "string", "description": "Data source to print; default: the rights recorded in the shown layers' metadata."},
             },
             "required": ["name"],
         },

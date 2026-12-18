@@ -8,13 +8,18 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_SECRET_PATTERNS = (
+_KEY_PATTERNS = (
     re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
     re.compile(r"\bgsk_[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"(?i)\b(password|passwd|pwd|token|apikey|api_key|secret|bearer)\s*([=:])\s*([^\s&;'\",]+)"),
 )
+_SENSITIVE_NAME_WORDS = (r"password|passwd|pwd|passphrase|sslpassword|token|access_token|refresh_token|id_token|auth_token|"
+                 r"apikey|api_key|key|secret|client_secret|secret_key|access_key")
+# name=value and name: value, the value bare or in quotes (QGIS writes password='x')
+_NAMED_SECRET_RE = re.compile(r"(?i)(?<![\w-])(" + _SENSITIVE_NAME_WORDS + r")(\s*[=:]\s*)('[^']*'|\"[^\"]*\"|[^\s&;'\",]+)")
+_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_URL_PASSWORD_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/:@\s]+):([^@/\s]+)@")
 
 
 def scrub_secrets(text: str) -> str:
@@ -22,12 +27,15 @@ def scrub_secrets(text: str) -> str:
     out = str(text or "")
     if not out:
         return ""
-    for idx, rx in enumerate(_SECRET_PATTERNS):
-        if idx == len(_SECRET_PATTERNS) - 1:
-            out = rx.sub(r"\1\2***", out)
-        else:
-            out = rx.sub("[REDACTED_KEY]", out)
-    return out
+    for rx in _KEY_PATTERNS:
+        out = rx.sub("[REDACTED_KEY]", out)
+    out = _URL_PASSWORD_RE.sub(r"\1:***@", out)
+    out = _BEARER_RE.sub(r"\1 ***", out)
+    return _NAMED_SECRET_RE.sub(r"\1\2***", out)
+
+
+_SECRET_KEYS = frozenset({"api_key", "apikey", "password", "passwd", "pwd", "token", "access_token", "refresh_token",
+                          "secret", "client_secret", "authorization"})
 
 
 def scrub_payload(value: Any) -> Any:
@@ -36,7 +44,7 @@ def scrub_payload(value: Any) -> Any:
         return scrub_secrets(value)
     if isinstance(value, dict):
         return {
-            k: ("***" if str(k).lower() in ("api_key", "password", "token", "secret") else scrub_payload(v))
+            k: ("***" if str(k).lower() in _SECRET_KEYS else scrub_payload(v))
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):

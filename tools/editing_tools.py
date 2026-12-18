@@ -515,6 +515,18 @@ def _guess_kind(value: Any) -> str:
     return "string"
 
 
+def _kind_of_values(values: list[Any]) -> str:
+    """Field type that holds every value: one decimal among whole numbers makes it a double, not only the first value counts."""
+    kinds = set()
+    for value in values:
+        if _json_value(value) is None:
+            continue
+        kinds.add({"QDate": "date", "QDateTime": "datetime"}.get(type(value).__name__) or _guess_kind(value))
+    if kinds and kinds <= {"integer", "long", "double"}:
+        return "double" if "double" in kinds else "long" if "long" in kinds else "integer"
+    return kinds.pop() if len(kinds) == 1 else "string"
+
+
 def _calculate_field(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import (
         QgsDistanceArea,
@@ -572,8 +584,7 @@ def _calculate_field(args: dict[str, Any]) -> dict[str, Any]:
     if idx < 0:
         kind = str(args.get("field_type") or "").strip().lower()
         if not kind:
-            sample = next((v for _fid, v in values if v is not None), None)
-            kind = _guess_kind(_json_value(sample))
+            kind = _kind_of_values([v for _fid, v in values])
         if kind not in _FIELD_TYPES:
             lyr.destroyEditCommand()
             return tool_error(f"`field_type` must be one of {', '.join(_FIELD_TYPES)}.", code="BAD_ARGUMENT")

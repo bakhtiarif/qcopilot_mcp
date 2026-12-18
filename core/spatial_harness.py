@@ -26,6 +26,9 @@ from typing import Any
 
 from .compat import build_no_geom_request, clean_attr_value, fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform
 from .settings import SettingsStore
+from .tool_registry import AmbiguousLayerError
+
+_LOG = logging.getLogger("q_copilot_mcp")
 
 
 def recommend_projected_crs(
@@ -90,7 +93,7 @@ def recommend_projected_crs(
             "datum_note": datum_note,
         }
 
-    return {
+    out = {
         "recommended_epsg": utm_epsg,
         "utm_epsg": utm_epsg,
         "zone": f"{zone_c}{hemi}",
@@ -98,6 +101,16 @@ def recommend_projected_crs(
         "rationale": f"Centroid ({lon_c:.3f}°E, {lat_c:.3f}°N) lies in UTM Zone {zone_c}{hemi} ({utm_epsg}).",
         "datum_note": datum_note,
     }
+    if multi_zone:
+        # UTM scale grows with the distance from the central meridian: k = 0.9996 (1 + (dlon cos lat)^2 / 2)
+        meridian = zone_c * 6.0 - 183.0
+        dlon = math.radians(max(abs(lon_min - meridian), abs(lon_max - meridian)))
+        k = 0.9996 * (1.0 + (dlon * math.cos(math.radians(min(abs(lat_min), abs(lat_max))))) ** 2 / 2.0)
+        out["warning"] = (
+            f"The data spans {span_lon:.1f}° of longitude, UTM zones {zone_min} to {zone_max}. In {utm_epsg} lengths at the edges are "
+            f"off by up to {abs(k - 1.0) * 100:.0f}% and areas by up to {abs(k * k - 1.0) * 100:.0f}%. For areas use the equal-area "
+            "EPSG:6933 or ellipsoidal measurement; for distances work zone by zone.")
+    return out
 
 
 def detect_swapped_lat_lon(xmin: float, ymin: float, xmax: float, ymax: float) -> str:
@@ -156,18 +169,92 @@ def check_aggregation_trap(fields: list[str], summaries: list[Any]) -> str | Non
     )
 
 
-_METRIC_SENSITIVE_ALGS = frozenset({
-    "native:buffer",
-    "native:multi_ring_constant_buffer",
-    "native:wedgebuffers",
-    "native:taperedbuffer",
-    "native:creategrid",
-    "native:transect",
-    "native:pointsalonglines",
-    "native:simplifygeometries",
-    "native:densifygeometriesgivenaninterval",
-    "qgis:randompointsinsidepolygons",
-})
+# Number parameters that hold a length in the units of the input layer, also where QGIS types them as plain numbers
+_LENGTH_NUMBERS = frozenset({"DISTANCE", "INTERVAL", "HSPACING", "VSPACING", "OUTER_RADIUS", "INNER_RADIUS", "START_WIDTH",
+                             "END_WIDTH", "WIDTH", "DELTA_X", "DELTA_Y", "RADIUS", "SPACING", "LENGTH"})
+# A result of these stays valid when the two layers do not meet (e.g. the difference is the whole input)
+_VALID_WITHOUT_OVERLAP = frozenset({"native:difference", "native:symmetricaldifference", "native:joinattributesbylocation",
+                                    "native:joinbylocationsummary", "qgis:joinbylocationsummary"})
+
+
+def _valid_without_overlap(alg_id: str, params: dict[str, Any]) -> bool:
+    if alg_id in _VALID_WITHOUT_OVERLAP:
+        return True
+    predicate = next((v for k, v in params.items() if str(k).upper() == "PREDICATE"), None)
+    values = predicate if isinstance(predicate, (list, tuple)) else [predicate]
+    return any(str(v).strip() == "2" for v in values)  # 2 = disjoint in "extract / select by location"
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _crs_and_bounds(value: Any, kind: str) -> tuple[Any, str, tuple[float, float, float, float] | None]:
+    """(CRS, what it belongs to, WGS 84 bounds) of a Processing parameter value: a CRS, a project layer or a file."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsMapLayer, QgsRasterLayer, QgsVectorLayer
+
+    if isinstance(value, dict):
+        value = value.get("source") or value.get("SOURCE")
+    if kind == "crs":
+        crs = value if isinstance(value, QgsCoordinateReferenceSystem) else QgsCoordinateReferenceSystem(str(value or ""))
+        return crs, f"CRS parameter '{crs.authid()}'", None
+    layer = value if isinstance(value, QgsMapLayer) else resolve_qgis_layer(value) if isinstance(value, str) else None
+    if layer is not None:
+        return layer.crs(), f"Layer '{layer.name()}'", layer_wgs84_bounds(layer)
+    path = str(value or "").strip()
+    if not path or not os.path.exists(path.split("|", 1)[0]):
+        return None, "", None
+    probe = QgsVectorLayer(path, "probe", "ogr")
+    if not probe.isValid():
+        probe = QgsRasterLayer(path.split("|", 1)[0], "probe", "gdal")
+    if not probe.isValid():
+        return None, "", None
+    return probe.crs(), f"File '{os.path.basename(path.split('|', 1)[0])}'", layer_wgs84_bounds(probe)
+
+
+def _distance_in_degrees(alg_id: str, params: dict[str, Any]) -> tuple[str, float, str, str, Any] | None:
+    """(parameter, value, source, CRS, WGS 84 bounds) of a length of 0.5 or more given to an algorithm whose input is in
+    degrees. The algorithm says which parameters are lengths and which layer or CRS gives their unit."""
+    from qgis.core import QgsApplication
+
+    try:
+        alg = QgsApplication.processingRegistry().algorithmById(alg_id)
+    except Exception:
+        _LOG.debug("No Processing registry for %s", alg_id, exc_info=True)
+        return None
+    if alg is None:
+        return None
+    given = {str(k).upper(): v for k, v in params.items()}
+    defs = list(alg.parameterDefinitions())
+    sources = [d for d in defs if d.type() in ("source", "vector", "raster", "layer", "crs") and not d.isDestination()]
+    for d in defs:
+        name = d.name().upper()
+        value = _number(given.get(name))
+        if value is None or abs(value) < 0.5:
+            continue
+        if d.type() == "distance":
+            parent_name = (d.parentParameterName() or "").upper()
+        elif d.type() == "number" and name in _LENGTH_NUMBERS and sources:
+            parent_name = sources[0].name().upper()
+        else:
+            continue
+        parent = next((s for s in defs if s.name().upper() == parent_name), None)
+        if parent is None:
+            continue
+        crs, source, bounds = _crs_and_bounds(given.get(parent_name), parent.type())
+        if crs is not None and crs.isValid() and crs.isGeographic():
+            return name, value, source, crs.authid(), bounds
+    return None
+
 
 _OVERLAY_PAIR_ALGS: dict[str, tuple[str, str]] = {
     "native:clip": ("INPUT", "OVERLAY"),
@@ -197,6 +284,7 @@ def _normalize_crs_code(val: Any) -> tuple[Any, str | None]:
 
 
 def resolve_qgis_layer(ref: Any):
+    """The project layer with this ID or name, or None. Raises AmbiguousLayerError when several layers have the name."""
     if not ref or not isinstance(ref, str):
         return None
     try:
@@ -207,23 +295,30 @@ def resolve_qgis_layer(ref: Any):
         lyr = proj.mapLayer(ref.strip())
         if lyr is not None:
             return lyr
-        by_name = proj.mapLayersByName(ref.strip())
-        if by_name:
-            return by_name[0]
-        low = ref.strip().lower()
-        for c in proj.mapLayers().values():
-            if c.name().strip().lower() == low:
-                return c
+        same = proj.mapLayersByName(ref.strip())
+        if not same:
+            low = ref.strip().lower()
+            same = [c for c in proj.mapLayers().values() if c.name().strip().lower() == low]
     except Exception:
+        _LOG.debug("Layer lookup of %r failed", ref, exc_info=True)
         return None
-    return None
+    if len(same) > 1:
+        raise AmbiguousLayerError(ref.strip(), [_layer_row(c) for c in same])
+    return same[0] if same else None
+
+
+def _layer_row(layer: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {"id": layer.id(), "name": layer.name(), "provider": layer.providerType()}
+    if is_vector_layer(layer):
+        row["feature_count"] = fast_feature_count(layer)
+    return row
 
 
 def layer_wgs84_bounds(layer: Any) -> tuple[float, float, float, float] | None:
     try:
         from qgis.core import QgsCoordinateReferenceSystem, QgsProject
         ext = layer.extent()
-        if ext is None or ext.isNull() or ext.isEmpty():
+        if ext is None or ext.isNull():  # a single point has an extent without width: still a place
             return None
         crs = layer.crs()
         wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
@@ -265,48 +360,29 @@ def preflight_check_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str,
                     params[pk] = nv
                     healed.append(f"parameters.{pk}: {note}")
 
+    warnings: list[str] = []
     if tname == "run_processing":
         alg_id = str(args.get("algorithm") or "").strip().lower()
         p = params if isinstance(params, dict) else {}
 
-        if alg_id in _METRIC_SENSITIVE_ALGS:
-            lyr = resolve_qgis_layer(p.get("INPUT"))
-            if lyr is not None:
-                try:
-                    crs = lyr.crs()
-                    is_geo = bool(crs.isValid() and crs.isGeographic())
-                except Exception:
-                    is_geo = False
-                if is_geo:
-                    dist_val = next(
-                        (
-                            float(p[k])
-                            for k in ("DISTANCE", "INTERVAL", "HSPACING", "VSPACING", "TOLERANCE", "OUTER_RADIUS")
-                            if isinstance(p.get(k), (int, float)) and not isinstance(p.get(k), bool)
-                        ),
-                        None,
-                    )
-                    if dist_val is not None and abs(dist_val) >= 0.5:
-                        bounds = layer_wgs84_bounds(lyr)
-                        rec = (
-                            recommend_projected_crs(*bounds, purpose="distance")
-                            if bounds is not None
-                            else {"recommended_epsg": "EPSG:3857", "rationale": "Layer is in degrees."}
-                        )
-                        approx_km = abs(dist_val) * 111.32
-                        return {
-                            "ok": False,
-                            "code": "CRS_GUARD",
-                            "error": (
-                                f"Geodesic CRS Error: Layer '{lyr.name()}' uses geographic CRS '{crs.authid()}' (DEGREES). "
-                                f"Passing {dist_val} to `{alg_id}` equals {dist_val}° (~{approx_km:,.1f} km!), not {dist_val} meters."
-                            ),
-                            "suggestion": (
-                                f"Reproject first to `{rec['recommended_epsg']}` ({rec['rationale']}) via "
-                                f"`prepare_clean_layer(layer='{lyr.name()}', target_crs='{rec['recommended_epsg']}')`, then run `{alg_id}`."
-                            ),
-                            "facts": {"recommended_epsg": rec["recommended_epsg"], "layer_crs": crs.authid()},
-                        }
+        hit = _distance_in_degrees(alg_id, p)
+        if hit is not None:
+            name, value, source, crs_id, bounds = hit
+            rec = recommend_projected_crs(*bounds, purpose="distance") if bounds is not None else None
+            target = rec["recommended_epsg"] if rec else "the UTM zone of the data"
+            return {
+                "ok": False,
+                "code": "CRS_GUARD",
+                "error": (
+                    f"Geodesic CRS Error: {source} uses geographic CRS '{crs_id}' (DEGREES). "
+                    f"Passing {name}={value:g} to `{alg_id}` equals {value:g}° (~{abs(value) * 111.32:,.1f} km!), not {value:g} meters."
+                ),
+                "suggestion": (
+                    f"Reproject first to {target}" + (f" ({rec['rationale']})" if rec else "")
+                    + f" with `prepare_clean_layer` or native:reprojectlayer, then run `{alg_id}`."
+                ),
+                "facts": {"recommended_epsg": rec["recommended_epsg"] if rec else None, "layer_crs": crs_id, "parameter": name},
+            }
 
         if alg_id in _OVERLAY_PAIR_ALGS:
             ka, kb = _OVERLAY_PAIR_ALGS[alg_id]
@@ -319,18 +395,18 @@ def preflight_check_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str,
                     disjoint = (ba[2] < bb[0]) or (bb[2] < ba[0]) or (ba[3] < bb[1]) or (bb[3] < ba[1])
                     if disjoint:
                         sw = detect_swapped_lat_lon(*ba) or detect_swapped_lat_lon(*bb)
-                        return {
-                            "ok": False,
-                            "code": "SPATIAL_DISJOINT_UNSOLVABLE",
-                            "error": (
-                                f"Spatial Feasibility Gate: `{alg_id}` aborted because '{la.name()}' "
-                                f"(WGS84 {[round(x, 4) for x in ba]}) and '{lb.name()}' "
-                                f"(WGS84 {[round(x, 4) for x in bb]}) have zero spatial overlap."
-                                + (f" {sw}" if sw else "")
-                            ),
-                            "suggestion": "Verify CRS assignment on both layers or inform the user that the two datasets cover disjoint regions.",
-                            "facts": {"bbox_a_wgs84": ba, "bbox_b_wgs84": bb},
-                        }
+                        text = (f"'{la.name()}' (WGS84 {[round(x, 4) for x in ba]}) and '{lb.name()}' "
+                                f"(WGS84 {[round(x, 4) for x in bb]}) have zero spatial overlap." + (f" {sw}" if sw else ""))
+                        if _valid_without_overlap(alg_id, p):
+                            warnings.append(f"{text} `{alg_id}` still gives a valid result, but nothing in it comes from the overlap.")
+                        else:
+                            return {
+                                "ok": False,
+                                "code": "SPATIAL_DISJOINT_UNSOLVABLE",
+                                "error": f"Spatial Feasibility Gate: `{alg_id}` aborted because {text}",
+                                "suggestion": "Verify CRS assignment on both layers or inform the user that the two datasets cover disjoint regions.",
+                                "facts": {"bbox_a_wgs84": ba, "bbox_b_wgs84": bb},
+                            }
 
         if alg_id in ("native:joinbylocationsummary", "qgis:joinbylocationsummary"):
             j_fields = p.get("JOIN_FIELDS") or []
@@ -349,7 +425,7 @@ def preflight_check_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str,
                     "facts": {"join_fields": list(j_fields)[:15]},
                 }
 
-    return {"ok": True, "auto_healed": healed}
+    return {"ok": True, "auto_healed": healed, "warnings": warnings}
 
 
 DOMAIN_SKILL_PACKS: dict[str, tuple[tuple[str, ...], str]] = {

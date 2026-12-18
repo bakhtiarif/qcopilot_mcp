@@ -10,8 +10,8 @@ Thread-Safety Guarantee:
 
 from __future__ import annotations
 
+import json
 import logging
-
 import threading
 from typing import Any
 
@@ -26,12 +26,15 @@ class SettingsStore:
     # Earlier namespaces whose values are copied once (missing keys only) on first launch:
     # the original Q-Copilot plugin, then its predecessor.
     LEGACY_GROUPS = ("QCopilot/Agent", "MCPQiu/Agent")
+    # Copied without a question. The permission mode is never copied: Autopilot of the chat is not a choice for agents.
     MIGRATED_KEYS = (
+        "spatial_reflexion_memory_json",
+        "effort_level",
+    )
+    # Folders and connections give agents access to data: copied only after the user said yes (see legacy_settings_offer)
+    OFFERED_KEYS = (
         "connected_folders_json",
         "connected_browser_sources_json",
-        "spatial_reflexion_memory_json",
-        "permission_mode",
-        "effort_level",
     )
     OBSOLETE_KEYS = ("provider_profiles_json", "active_profile_id", "custom_instructions", "mcp_token", "_migrated_v1", "_migrated_v2")
 
@@ -61,6 +64,26 @@ class SettingsStore:
                 if self._qgs.contains(src) and not self._qgs.contains(dst):
                     self._qgs.setValue(dst, self._qgs.value(src))
         self._qgs.setValue(flag_key, "1")
+
+    def legacy_settings_offer(self) -> dict[str, str]:
+        """{key: value} of the Connected Folders and data connections of an installed Q-Copilot that this plugin does
+        not have yet; empty once the user answered. Main thread only."""
+        if self._qgs is None or str(self.get("legacy_offer_answered", "") or "") == "1":
+            return {}
+        offer: dict[str, str] = {}
+        for legacy in self.LEGACY_GROUPS:
+            for k in self.OFFERED_KEYS:
+                value = str(self._qgs.value(f"{legacy}/{k}", "") or "").strip()
+                if k not in offer and value and value not in ("[]", "{}") and not str(self.get(k, "") or "").strip():
+                    offer[k] = value
+        return offer
+
+    def answer_legacy_offer(self, offer: dict[str, str], *, copy: bool) -> None:
+        if copy:
+            for k, value in offer.items():
+                if k in self.OFFERED_KEYS:
+                    self.set(k, value)
+        self.set("legacy_offer_answered", "1")
 
     def _warm_cache_from_qgs(self) -> None:
         if self._qgs is None or not is_main_qt_thread():
@@ -114,6 +137,17 @@ class SettingsStore:
         self.set("permission_mode", m if m in ("ask", "careful", "autopilot") else "careful")
 
     @property
+    def tool_set(self) -> str:
+        """'all' tools in tools/list, or only the 'core' tools (CORE_MCP_TOOLS)."""
+        val = str(self.get("tool_set", "all") or "all").strip().lower()
+        return val if val in ("all", "core") else "all"
+
+    @tool_set.setter
+    def tool_set(self, value: str) -> None:
+        v = str(value or "all").strip().lower()
+        self.set("tool_set", v if v in ("all", "core") else "all")
+
+    @property
     def effort_level(self) -> str:
         val = str(self.get("effort_level", "medium") or "medium").strip().lower()
         return val if val in ("low", "medium", "high", "max") else "medium"
@@ -151,3 +185,22 @@ class SettingsStore:
     @mcp_onboarded.setter
     def mcp_onboarded(self, done: bool) -> None:
         self.set("mcp_onboarded", "true" if done else "false")
+
+
+def describe_legacy_offer(offer: dict[str, str]) -> str:
+    """'2 Connected Folders and 1 data connection': what the copy would give agents access to."""
+    def count(key: str) -> int:
+        try:
+            data = json.loads(offer.get(key) or "null")
+        except ValueError:
+            return 0
+        if isinstance(data, dict):
+            return sum(1 for v in data.values() if isinstance(v, dict) and v.get("enabled"))
+        return len(data) if isinstance(data, list) else 0
+
+    parts = []
+    for key, word in (("connected_folders_json", "Connected Folder"), ("connected_browser_sources_json", "data connection")):
+        n = count(key)
+        if n:
+            parts.append(f"{n} {word}{'' if n == 1 else 's'}")
+    return " and ".join(parts)

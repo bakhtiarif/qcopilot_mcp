@@ -20,7 +20,7 @@ import os
 from typing import Any
 
 import qgis.utils
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 
 try:
@@ -34,7 +34,7 @@ from .core.mcp_bridge import McpBridge
 from .core.mcp_server import McpHttpServer
 from .core.plugin_access import PluginAccessStore, eligible_plugins
 from .core.plugin_hub import PluginHub
-from .core.settings import SettingsStore
+from .core.settings import SettingsStore, describe_legacy_offer
 from .tools import build_default_registry
 from .ui.about_dialog import AboutDialog
 from .ui.connections_dialog import BrowserConnectionsDialog
@@ -134,8 +134,30 @@ class QCopilotMcpPlugin:
         first_run = not self.settings.mcp_onboarded
         if first_run:
             self.settings.mcp_onboarded = True
+        if self.iface is not None and self.settings.legacy_settings_offer():
+            QTimer.singleShot(2000, self._offer_legacy_settings)  # after QGIS has finished opening
         # First run: open the panel so the user immediately sees the switch and the Connect buttons.
         self._set_dock_visible(first_run or self.settings.get("dock_visible", "false") == "true")
+
+    def _offer_legacy_settings(self) -> None:
+        """Asks once whether agents may use the folders and connections the user gave the Q-Copilot chat."""
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        offer = self.settings.legacy_settings_offer()
+        what = describe_legacy_offer(offer)
+        if not what:
+            self.settings.answer_legacy_offer(offer, copy=False)
+            return
+        yes = qt_enum(QMessageBox, "StandardButton.Yes", "Yes")
+        no = qt_enum(QMessageBox, "StandardButton.No", "No")
+        answer = QMessageBox.question(
+            self._main_window(), "Q-Copilot MCP",
+            f"The Q-Copilot chat plugin has {what}.\n\nGive AI agents that connect to Q-Copilot MCP the same access? "
+            "You can change this later with the Folders and Data Connections buttons. Permission starts at Careful.",
+            yes | no, no)
+        self.settings.answer_legacy_offer(offer, copy=answer == yes)
+        if answer == yes and self.dock is not None:
+            self.dock.refresh()
 
     def unload(self) -> None:
         if getattr(self, "plugin_hub", None) is not None:
@@ -211,8 +233,6 @@ class QCopilotMcpPlugin:
                 mw.addDockWidget(area, self.dock)
                 mw.splitDockWidget(layers, self.dock, vertical)
             if resize:
-                from qgis.PyQt.QtCore import QTimer
-
                 QTimer.singleShot(0, self._size_dock_share)
             return True
         left = qt_enum(Qt, "DockWidgetArea.LeftDockWidgetArea", "LeftDockWidgetArea")
@@ -287,6 +307,7 @@ class QCopilotMcpPlugin:
             )
             return False, self._mcp_error
         self.mcp_server = server
+        self.mcp_bridge.client_label = server.protocol.client_label  # approval dialogs name the agent
         self._mcp_error = ""
         return True, f"MCP server ON at {server.url}"
 

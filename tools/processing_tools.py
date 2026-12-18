@@ -13,12 +13,14 @@ from collections.abc import Iterator
 from typing import Any
 
 from ..core.approval import Notice
-from ..core.compat import add_layer_cartographic, fast_feature_count, layer_file, layers_on_paths, norm_path_key, run_processing_safe
+from ..core.compat import add_layer_cartographic, fast_feature_count, is_subpath, layer_file, layers_on_paths, norm_path_key, run_processing_safe
+from ..core.connected_folders import ConnectedFolderStore
+from ..core.connected_sources import ConnectedSourceStore
 from ..core.path_guard import SOURCE_PARAM_TYPES, algorithm_parameters
 from ..core.safe_export import ExportError, export_tool, gpkg_tables, quoted
 from ..core.spatial_harness import resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
-from .browser_connection_tools import SQL_MUTATING_KEYWORDS_RE
+from .browser_connection_tools import SQL_MUTATING_KEYWORDS_RE, is_readonly_sql_safe
 
 
 def _list_algorithms(args: dict[str, Any]) -> dict[str, Any]:
@@ -183,6 +185,79 @@ def _processing_danger(args: dict[str, Any]) -> str:
         if any(SQL_MUTATING_KEYWORDS_RE.search(text) for name in ("SQL", "EXTRA", "OPTIONS") for text in _texts(params.get(name))):
             return "destructive"
     return "destructive" if algorithm in _DESTRUCTIVE else overwrite_danger(args)
+
+
+# Write into the database of a QGIS connection, named in DATABASE; the second only loads when its SQL only reads
+_INTO_CONNECTION = {
+    "native:postgisexecutesql": "postgres", "native:postgisexecuteandloadsql": "postgres", "native:importintopostgis": "postgres",
+    "gdal:importvectorintopostgisdatabaseavailableconnections": "postgres",
+    "native:spatialiteexecutesqlregistered": "spatialite", "native:importintospatialiteregistered": "spatialite",
+}
+_LOADS_WHEN_READING = frozenset({"native:postgisexecuteandloadsql"})
+# Write into a file, given in this parameter as a path or a layer
+_INTO_FILE = {"native:spatialiteexecutesql": "DATABASE", "native:importintospatialite": "DATABASE", "native:truncatetable": "INPUT"}
+_DBNAME_RE = re.compile(r"""dbname\s*=\s*(['"])(?P<path>.+?)\1""", re.IGNORECASE)
+
+
+def _read_only_target(args: dict[str, Any]) -> dict[str, Any] | None:
+    """Refuses, before anybody is asked, SQL or an import into a connection or Connected Folder the user set to Read-Only."""
+    algorithm = _algorithm_id(args)
+    params = _parameters(args)
+    if algorithm in _LOADS_WHEN_READING and is_readonly_sql_safe("\n".join(_texts(params.get("SQL"))))[0]:
+        return None
+    if algorithm in _INTO_CONNECTION:
+        for name in _texts(params.get("DATABASE")):
+            problem = _connection_problem(name.strip(), _INTO_CONNECTION[algorithm])
+            if problem:
+                return _read_only_error(problem)
+        return None
+    key = _INTO_FILE.get(algorithm)
+    if key is None and algorithm.startswith("gdal:") and any(
+            SQL_MUTATING_KEYWORDS_RE.search(text) for name in ("SQL", "EXTRA", "OPTIONS") for text in _texts(params.get(name))):
+        key = "INPUT"  # `-sql "DELETE ..."` changes the input file
+    for value in _texts(params.get(key)) if key else ():
+        problem = _file_problem(_file_of(value))
+        if problem:
+            return _read_only_error(problem)
+    return None
+
+
+def _read_only_error(problem: str) -> dict[str, Any]:
+    return tool_error(f"{problem} Nothing was run.", code="READ_ONLY_TARGET",
+                      suggestion="Write the result to a new file or table instead, or ask the user to make the target Read & Write "
+                                 "in the Q-Copilot MCP panel.")
+
+
+def _connection_problem(name: str, provider: str) -> str:
+    entries = [e for e in ConnectedSourceStore().list_merged_connections() if e.provider == provider and e.name == name]
+    if any(e.enabled and e.writable and e.supports_write for e in entries):
+        return ""
+    state = "Read-Only" if any(e.enabled for e in entries) else "not Active"
+    return f"The {provider} connection '{name}' is {state} for agents in Q-Copilot MCP."
+
+
+def _file_of(value: str) -> str:
+    layer = resolve_qgis_layer(value)
+    if layer is not None:
+        return layer_file(layer)[0]
+    match = _DBNAME_RE.search(value)
+    return (match.group("path") if match else value.split("|", 1)[0]).strip()
+
+
+def _file_problem(path: str) -> str:
+    if not path:
+        return ""
+    folders = [f for f in ConnectedFolderStore().active_folders() if is_subpath(path, f.path)]
+    folder = max(folders, key=lambda f: len(norm_path_key(f.path)), default=None)
+    if folder is not None and not folder.writable:
+        return f"{os.path.basename(path)} is in the Connected Folder '{folder.label}', which is Read-Only."
+    for entry in ConnectedSourceStore().list_merged_connections():
+        match = _DBNAME_RE.search(entry.endpoint_summary)
+        entry_path = (match.group("path") if match else entry.endpoint_summary.split("|", 1)[0]).strip()
+        if (entry.provider in ("ogr", "spatialite") and entry.enabled and not entry.writable and entry_path
+                and norm_path_key(entry_path) == norm_path_key(path)):
+            return f"{os.path.basename(path)} belongs to the connection '{entry.name}', which is Read-Only."
+    return ""
 
 
 # Algorithms of these providers work inside QGIS. All others start a program, often through a batch file or shell script
@@ -407,6 +482,7 @@ def register_processing_tools(registry: ToolRegistry) -> None:
         danger="write",
         dynamic_danger=_processing_danger,
         notices=_processing_notices,
+        precheck=_read_only_target,
         description="Execute a QGIS Processing algorithm on project layers (guarded automatically by Q-Copilot MCP's Geodesic CRS, Disjoint BBox, and Anti-MAUP Pre-Flight Harness).",
         parameters={
             "type": "object",

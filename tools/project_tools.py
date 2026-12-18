@@ -14,6 +14,7 @@ from ..core.compat import (
     add_layer_cartographic,
     build_no_geom_request,
     clean_attr_value,
+    expression_problem,
     fast_feature_count,
     is_raster_layer,
     is_run_cancelled,
@@ -41,6 +42,9 @@ from ..core.safe_export import (
 from ..core.spatial_harness import layer_wgs84_bounds, resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
 from ..core.unsaved_work import removal_losses, removal_notices
+
+
+MAX_CONTEXT_LAYERS = 40
 
 
 def collect_live_project_context() -> dict[str, Any]:
@@ -76,7 +80,7 @@ def collect_live_project_context() -> dict[str, Any]:
             if ml.id() not in seen_ids:
                 ordered_lyrs.append(ml)
                 seen_ids.add(ml.id())
-        for lyr in ordered_lyrs[:40]:
+        for lyr in ordered_lyrs[:MAX_CONTEXT_LAYERS]:
             node = root.findLayer(lyr.id()) if root else None
             vis = bool(node.isVisible()) if node is not None else True
             row: dict[str, Any] = {
@@ -103,14 +107,20 @@ def collect_live_project_context() -> dict[str, Any]:
                 row["kind"] = "other"
             layers_out.append(row)
 
-        return {
+        out = {
+            # which project this QGIS has open: with two QGIS windows the agent can tell them apart
+            "project_name": proj.title() or proj.baseName() or None,
             "project_file": proj.fileName() or "(unsaved project)",
-            "project_crs": proj.crs().authid() if proj.crs().isValid() else "EPSG:4326",
-            "ellipsoid": proj.ellipsoid() or "WGS84",
+            "project_crs": proj.crs().authid() if proj.crs().isValid() else None,
+            "ellipsoid": proj.ellipsoid() if proj.ellipsoid() and proj.ellipsoid() != "NONE" else None,
             "canvas": canvas_info,
             "layer_count": len(proj.mapLayers()),
             "layers": layers_out,
         }
+        if len(ordered_lyrs) > len(layers_out):
+            out["layers_omitted"] = len(ordered_lyrs) - len(layers_out)
+            out["note"] = f"Only the first {len(layers_out)} layers are listed; call `get_layer_info` for the others."
+        return out
     except Exception:
         return {}
 
@@ -185,6 +195,9 @@ def _get_features(args: dict[str, Any]) -> dict[str, Any]:
 
     req = QgsFeatureRequest()
     if expr:
+        problem = expression_problem(expr, lyr)
+        if problem:
+            return tool_error(problem, code="BAD_EXPRESSION", suggestion="Fix the expression; field names are case-sensitive.")
         req.setFilterExpression(expr)
     if not include_geom:
         req.setFlags(qgis_no_geometry_flag())
@@ -289,27 +302,33 @@ def _evaluate_expression(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
 
     expr_str = str(args.get("expression") or "").strip()
-    exp = QgsExpression(expr_str)
-    if exp.hasParserError():
-        return tool_error(f"Expression syntax error: {exp.parserErrorString()}")
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(resolve_qgis_layer(args.get("layer"))))
-    ref = args.get("layer")
+    ref = str(args.get("layer") or "").strip()
     lyr = resolve_qgis_layer(ref) if ref else None
+    if ref and lyr is None:
+        return tool_error(f"Layer '{ref}' not found.", code="LAYER_NOT_FOUND", suggestion="Call `list_layers` for the exact names.")
+    problem = expression_problem(expr_str, lyr if lyr is not None and hasattr(lyr, "getFeatures") else None)
+    if problem:
+        return tool_error(problem, code="BAD_EXPRESSION", suggestion="Fix the expression; field names are case-sensitive.")
+    exp = QgsExpression(expr_str)
+    ctx = QgsExpressionContext()
+    ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(lyr))
     if lyr is not None and hasattr(lyr, "getFeatures"):
         limit = max(1, min(50, int(args.get("limit") or 10)))
+        exp.prepare(ctx)
         out = []
         for feat in lyr.getFeatures():
             ctx.setFeature(feat)
             val = exp.evaluate(ctx)
-            out.append({"fid": int(feat.id()), "value": val})
+            if exp.hasEvalError():
+                return tool_error(f"Expression error on feature {feat.id()}: {exp.evalErrorString()}", code="BAD_EXPRESSION")
+            out.append({"fid": int(feat.id()), "value": clean_attr_value(val)})
             if len(out) >= limit:
                 break
         return {"expression": expr_str, "layer": lyr.name(), "results": out}
     val = exp.evaluate(ctx)
     if exp.hasEvalError():
-        return tool_error(f"Evaluation error: {exp.evalErrorString()}")
-    return {"expression": expr_str, "value": val}
+        return tool_error(f"Evaluation error: {exp.evalErrorString()}", code="BAD_EXPRESSION")
+    return {"expression": expr_str, "value": clean_attr_value(val)}
 
 
 def _select_features(args: dict[str, Any]) -> dict[str, Any]:
@@ -320,6 +339,9 @@ def _select_features(args: dict[str, Any]) -> dict[str, Any]:
         lyr.removeSelection()
         return {"layer": lyr.name(), "selected_count": 0}
     expr = str(args.get("expression") or "").strip()
+    problem = expression_problem(expr, lyr)
+    if problem:
+        return tool_error(problem, code="BAD_EXPRESSION", suggestion="Fix the expression; field names are case-sensitive.")
     lyr.selectByExpression(expr)
     return {"layer": lyr.name(), "expression": expr, "selected_count": int(lyr.selectedFeatureCount())}
 
@@ -456,6 +478,8 @@ def _manage_bookmarks_and_themes(args: dict[str, Any]) -> dict[str, Any]:
     tc = proj.mapThemeCollection()
     if action == "list_themes":
         return {"map_themes": list(tc.mapThemes())}
+    if action.endswith("_bookmark") or action == "list_bookmarks":
+        return _bookmarks(action, args)
     if action == "apply_theme":
         tname = str(args.get("name") or "").strip()
         if tname not in tc.mapThemes():
@@ -470,6 +494,70 @@ def _manage_bookmarks_and_themes(args: dict[str, Any]) -> dict[str, Any]:
             tc.applyTheme(tname, root, model)
         return {"status": "ok", "applied_theme": tname}
     return {"map_themes": list(tc.mapThemes())}
+
+
+_THEME_DANGER = {"apply_theme": "write", "add_bookmark": "write", "remove_bookmark": "destructive"}
+
+
+def _bookmark_row(bookmark: Any, scope: str) -> dict[str, Any]:
+    ext = bookmark.extent()
+    return {"id": bookmark.id(), "name": bookmark.name(), "group": bookmark.group(), "scope": scope,
+            "crs": ext.crs().authid() if ext.crs().isValid() else None,
+            "extent": [round(v, 6) for v in (ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum())]}
+
+
+def _bookmarks(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Spatial Bookmarks: the project's own, plus the user's bookmarks for reading and zooming."""
+    import qgis.utils
+    from qgis.core import (QgsApplication, QgsBookmark, QgsCoordinateReferenceSystem, QgsProject, QgsRectangle,
+                           QgsReferencedRectangle)
+
+    project_bm = QgsProject.instance().bookmarkManager()
+    managers = [("project", project_bm), ("user", QgsApplication.bookmarkManager())]
+    if action == "list_bookmarks":
+        return {"bookmarks": [_bookmark_row(b, scope) for scope, m in managers for b in m.bookmarks()]}
+    iface = getattr(qgis.utils, "iface", None)
+    canvas = iface.mapCanvas() if iface is not None else None
+    name = str(args.get("name") or "").strip()
+    if action == "add_bookmark":
+        if not name:
+            return tool_error("Give the bookmark a `name`.", code="BAD_ARGUMENT")
+        extent = args.get("extent")
+        if extent:
+            crs = QgsCoordinateReferenceSystem(str(args.get("crs") or "")) if args.get("crs") else QgsProject.instance().crs()
+            if not crs.isValid():
+                return tool_error(f"Unknown CRS '{args.get('crs')}'.", code="BAD_ARGUMENT")
+            rect = QgsReferencedRectangle(QgsRectangle(*[float(v) for v in extent]), crs)
+        elif canvas is not None:
+            rect = QgsReferencedRectangle(canvas.extent(), canvas.mapSettings().destinationCrs())
+        else:
+            return tool_error("Give `extent` [xmin, ymin, xmax, ymax]: there is no Map Canvas to take the view from.", code="BAD_ARGUMENT")
+        bookmark = QgsBookmark()
+        bookmark.setName(name)
+        bookmark.setGroup(str(args.get("group") or ""))
+        bookmark.setExtent(rect)
+        added = project_bm.addBookmark(bookmark)  # (id, ok) in PyQGIS
+        new_id, ok = added if isinstance(added, tuple) else (added, bool(added))
+        if not ok:
+            return tool_error(f"QGIS did not add the bookmark '{name}'.")
+        return {"status": "ok", "id": new_id, "name": name, "scope": "project"}
+    ref = str(args.get("id") or name)
+    scopes = managers if action == "zoom_to_bookmark" else managers[:1]  # only the project's own bookmarks are removed
+    found = [(scope, m, b) for scope, m in scopes for b in m.bookmarks() if ref in (b.id(), b.name())]
+    if not found:
+        return tool_error(f"Bookmark '{ref}' not found.", code="NOT_FOUND", suggestion="Call with action='list_bookmarks'.")
+    if len(found) > 1:
+        return tool_error(f"{len(found)} bookmarks are called '{ref}'. Nothing was done.", code="AMBIGUOUS_BOOKMARK",
+                          bookmarks=[_bookmark_row(b, scope) for scope, _m, b in found])
+    scope, manager, bookmark = found[0]
+    if action == "remove_bookmark":
+        manager.removeBookmark(bookmark.id())
+        return {"status": "ok", "removed": bookmark.name()}
+    if canvas is None:
+        return {"status": "ok", "bookmark": _bookmark_row(bookmark, scope), "note": "Headless session: no Map Canvas to zoom."}
+    canvas.setReferencedExtent(bookmark.extent())
+    canvas.refresh()
+    return {"status": "ok", "zoomed_to": bookmark.name()}
 
 
 def _add_data(args: dict[str, Any]) -> dict[str, Any]:
@@ -681,12 +769,20 @@ def register_project_tools(registry: ToolRegistry) -> None:
         name="manage_bookmarks_and_themes",
         category="project",
         danger="read",
-        description="List or apply QGIS Map Themes configured in the project.",
+        dynamic_danger=lambda a: _THEME_DANGER.get(str(a.get("action") or "").strip().lower(), "read"),
+        description=("Map Themes (list, apply) and Spatial Bookmarks (list, zoom to, add to the project, remove from the project). "
+                     "Applying a theme changes which layers are visible."),
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list_themes", "apply_theme"], "description": "Map theme operation."},
-                "name": {"type": "string", "description": "Theme name when action='apply_theme'."},
+                "action": {"type": "string", "enum": ["list_themes", "apply_theme", "list_bookmarks", "zoom_to_bookmark", "add_bookmark",
+                                                      "remove_bookmark"], "description": "Operation (default list_themes)."},
+                "name": {"type": "string", "description": "Theme or bookmark name."},
+                "id": {"type": "string", "description": "Bookmark ID from list_bookmarks, when several have the same name."},
+                "extent": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
+                           "description": "add_bookmark: [xmin, ymin, xmax, ymax]; default the current map view."},
+                "crs": {"type": "string", "description": "add_bookmark: CRS of `extent` (default the project CRS)."},
+                "group": {"type": "string", "description": "add_bookmark: optional bookmark group."},
             },
         },
         handler=_manage_bookmarks_and_themes,

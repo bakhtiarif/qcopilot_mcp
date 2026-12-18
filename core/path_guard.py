@@ -174,14 +174,22 @@ def _processing_temp_dir() -> str:
     return str(QgsProcessingUtils.tempFolder() or "")
 
 
+def _is_project_layer(ref: str) -> bool:
+    from .spatial_harness import resolve_qgis_layer
+    from .tool_registry import AmbiguousLayerError
+
+    try:
+        return resolve_qgis_layer(ref) is not None
+    except AmbiguousLayerError:
+        return True  # a layer, not a path; the tool itself refuses the name
+
+
 def paths_outside_folders(tool_name: str, args: dict[str, Any], settings: SettingsStore | None = None) -> list[str]:
     """Local paths in this call that are not inside an active Connected Folder. Main thread only."""
     if tool_name not in _SOURCE_ARGS and tool_name not in ("run_processing", "connection_load_to_canvas"):
         return []
     try:
-        from .spatial_harness import resolve_qgis_layer
-
-        check = _Checker(settings, _processing_temp_dir(), lambda ref: resolve_qgis_layer(ref) is not None)
+        check = _Checker(settings, _processing_temp_dir(), _is_project_layer)
         if tool_name in _SOURCE_ARGS:
             arg, provider_arg = _SOURCE_ARGS[tool_name]
             check.source(str(args.get(arg) or ""), str(args.get(provider_arg) or "").strip().lower() if provider_arg else "")
