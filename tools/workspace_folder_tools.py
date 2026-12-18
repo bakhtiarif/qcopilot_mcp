@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import sqlite3
-import stat
 import zipfile
 from typing import Any
 
@@ -19,8 +18,11 @@ _LOG = logging.getLogger("q_copilot_mcp")
 
 from ..core.compat import (
     add_layer_cartographic,
-    detach_locked_canvas_layers,
-    is_vector_layer,
+    detach_layers,
+    is_subpath,
+    layers_on_paths,
+    move_to_trash,
+    norm_path_key,
     reattach_canvas_layers,
     release_qgis_handle,
     safe_relpath,
@@ -28,33 +30,48 @@ from ..core.compat import (
     sync_canvas_after_layer_load,
     to_gdal_vsi_path,
     to_sqlite_ro_uri,
+    unsaved_edits,
 )
-from ..core.connected_folders import is_sensitive_path, resolve_in_connected_folders
+from ..core.connected_folders import ConnectedFolderStore, is_sensitive_path, resolve_in_connected_folders
+from ..core.safe_export import (
+    ExportError,
+    check_file_type,
+    export_files,
+    export_tables,
+    export_tool,
+    file_extension,
+    file_notes,
+    layer_refs,
+    output_crs,
+    quoted,
+    save_style,
+    unique_names,
+    vector_layers,
+)
+from ..core.safe_files import (
+    RASTER_PARTS,
+    SHP_PARTS,
+    SQLITE_EXTS,
+    HalfDoneError,
+    copy_dataset,
+    dataset_files,
+    in_geodatabase,
+    is_in_use,
+    renamed_files,
+    swap_files,
+    work_folder,
+)
 from ..core.settings import SettingsStore
-from ..core.spatial_harness import resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
 
-_SHP_SIDECARS = frozenset({".shx", ".dbf", ".prj", ".cpg", ".qpj", ".sbn", ".sbx", ".qix", ".fix"})
-_RASTER_SIDECARS = frozenset({".tfw", ".wld", ".ovr", ".aux.xml", ".IMD", ".RPB"})
 _VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".json", ".fgb", ".kml", ".gml", ".tab", ".mif", ".dxf", ".csv"})
-_RASTER_EXTS = frozenset({".tif", ".tiff", ".img", ".asc", ".jp2", ".ecw", ".SID", ".vrt", ".nc"})
+_RASTER_EXTS = frozenset({".tif", ".tiff", ".img", ".asc", ".jp2", ".ecw", ".sid", ".vrt", ".nc"})
 _TEXT_EXTS = frozenset({".py", ".sql", ".qml", ".sld", ".qpt", ".md", ".txt", ".json", ".geojson", ".csv", ".yaml", ".yml", ".xml", ".html", ".ini", ".prj", ".cpg"})
+_WRITABLE_EXTS = _TEXT_EXTS | {".tsv", ".csvt", ".toml", ".cfg", ".conf", ".rst", ".log", ".js", ".css", ".htm", ".svg", ".kml", ".gml", ".gpx", ".vrt", ".qmd"}
+# Renaming converts nothing, so a file keeps the extension that says what data it holds
+_DATA_EXTS = _VECTOR_EXTS | _RASTER_EXTS | SQLITE_EXTS | {".kmz", ".gpx", ".las", ".laz", ".zip", ".xlsx", ".gdb"}
+_SAME_TYPE = {".tiff": ".tif", ".jpeg": ".jpg"}
 _MAX_TEXT_BYTES = 2 * 1024 * 1024  # 2 MB cap
-
-
-def _delete_dir_tree(dir_path: str) -> None:
-    """Safely deletes a verified directory inside a Connected Folder bottom-up (Windows NTFS friendly)."""
-    for dp, dns, fns in os.walk(dir_path, topdown=False):
-        for fn in fns:
-            fp = os.path.join(dp, fn)
-            try:
-                os.chmod(fp, stat.S_IRUSR | stat.S_IWUSR)
-            except OSError as exc:
-                _LOG.debug("chmod owner-rw skipped before unlink: %s", exc)
-            os.unlink(fp)
-        for dn in dns:
-            os.rmdir(os.path.join(dp, dn))
-    os.rmdir(dir_path)
 
 
 def _peek_gpkg_sublayers(gpkg_path: str) -> list[dict[str, Any]]:
@@ -87,31 +104,8 @@ def _peek_zip_gis_members(zip_path: str) -> list[str]:
     return members[:30]
 
 
-def _bundle_dataset_files(primary_path: str) -> list[str]:
-    """Collects primary GIS file plus all companion Shapefile/raster sidecars in the same folder."""
-    if os.path.isdir(primary_path):
-        return [primary_path]
-    folder = os.path.dirname(primary_path)
-    base = os.path.basename(primary_path)
-    stem, ext = os.path.splitext(base)
-    ext_low = ext.lower()
-    files = [primary_path]
-    if ext_low in (".shp", ".tif", ".tiff") and os.path.isdir(folder):
-        for fn in os.listdir(folder):
-            if fn == base:
-                continue
-            _f_stem, f_ext = os.path.splitext(fn)
-            if fn.lower().startswith(stem.lower() + ".") and (
-                f_ext.lower() in _SHP_SIDECARS
-                or f_ext.lower() in _RASTER_SIDECARS
-                or fn.lower().endswith(".aux.xml")
-            ):
-                files.append(os.path.join(folder, fn))
-    return files
-
-
 def _list_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    raw_p = str(args.get("folder_path") or args.get("path") or "").strip()
+    raw_p = str(args.get("folder_path") or "").strip()
     target, cf, err = resolve_in_connected_folders(raw_p, require_write=False, settings=settings)
     if err:
         return tool_error(err, code="FOLDER_ACCESS_DENIED")
@@ -155,9 +149,9 @@ def _list_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
 
             stem, ext = os.path.splitext(fn)
             ext_low = ext.lower()
-            if ext_low in _SHP_SIDECARS and stem.lower() in stems_with_shp:
+            if ext_low in SHP_PARTS and stem.lower() in stems_with_shp:
                 continue
-            if (ext_low in _RASTER_SIDECARS or fn.lower().endswith(".aux.xml")) and any(
+            if (ext_low in RASTER_PARTS or fn.lower().endswith(".aux.xml")) and any(
                 fn.lower().startswith(ts + ".") for ts in stems_with_tif
             ):
                 continue
@@ -177,7 +171,7 @@ def _list_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
             )
             item: dict[str, Any] = {"name": fn, "relative_path": rel, "kind": kind, "size_bytes": sz}
             if ext_low == ".shp":
-                sidecars = [os.path.basename(p) for p in _bundle_dataset_files(full) if p != full]
+                sidecars = [os.path.basename(p) for p in dataset_files(full) if p != full]
                 item["sidecars_bundled"] = sidecars
                 item["has_prj"] = any(s.lower().endswith(".prj") for s in sidecars)
             elif ext_low == ".gpkg":
@@ -197,7 +191,7 @@ def _list_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
 
 
 def _read_file(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    raw_p = str(args.get("file_path") or args.get("path") or "").strip()
+    raw_p = str(args.get("file_path") or "").strip()
     if not raw_p:
         return tool_error("Provide `file_path` inside an active Connected Folder.")
     target, cf, err = resolve_in_connected_folders(raw_p, require_write=False, settings=settings)
@@ -239,7 +233,7 @@ def _read_file(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
 
 
 def _search_text(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    raw_p = str(args.get("folder_path") or args.get("path") or "").strip()
+    raw_p = str(args.get("folder_path") or "").strip()
     target, cf, err = resolve_in_connected_folders(raw_p, require_write=False, settings=settings)
     if err:
         return tool_error(err, code="FOLDER_ACCESS_DENIED")
@@ -281,118 +275,250 @@ def _search_text(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
 
 
 def _write_file(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    raw_p = str(args.get("file_path") or args.get("path") or "").strip()
+    raw_p = str(args.get("file_path") or "").strip()
     if not raw_p:
-        return tool_error("Provide `file_path` inside a Read & Write Connected Folder.")
+        return tool_error("Provide `file_path` inside a Read & Write Connected Folder.", code="MISSING_PATH")
     target, cf, err = resolve_in_connected_folders(raw_p, require_write=True, settings=settings)
     if err:
         return tool_error(err, code="FOLDER_PERMISSION_DENIED")
     if os.path.isdir(target):
         return tool_error(f"Target '{target}' is a directory, not a file path.")
+    name = os.path.basename(target)
+    ext = os.path.splitext(name)[1].lower()
+    if ext and ext not in _WRITABLE_EXTS:
+        return tool_error(f"'{name}' is not a text file; this tool writes text only. Nothing was changed.", code="NOT_A_TEXT_FILE",
+                          suggestion=f"Allowed file types: {', '.join(sorted(_WRITABLE_EXTS))}. Use `export_layer` for GIS data.")
+    mode = args.get("mode", "write")
+    replacing = mode == "replace_text"
+    given = args.get("new_text" if replacing else "content")
+    if given is None or (replacing and not args.get("old_text")):
+        needed = "`old_text` (the exact text to replace) and `new_text`" if replacing else "`content`"
+        return tool_error(f"Mode '{mode}' needs {needed}. Nothing was changed.", code="MISSING_CONTENT")
+    text = str(given)
 
-    mode = str(args.get("mode") or "write").strip().lower()
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if mode == "write" and os.path.exists(target) and not arg_flag(args, "overwrite"):
+        return tool_error(f"'{name}' already exists. Nothing was changed.", code="FILE_EXISTS",
+                          suggestion="Use another name, change a part of the file with mode='append' or 'replace_text', "
+                                     "or ask the user and pass overwrite=true.")
 
-    if mode == "replace_text":
-        if not os.path.isfile(target):
-            return tool_error(f"Cannot replace_text: file does not exist: {target}")
-        old_t = str(args.get("old_text") or "")
-        new_t = str(args.get("new_text") or "")
-        with open(target, "r", encoding="utf-8") as fh:
-            cur = fh.read()
-        if old_t not in cur:
-            return tool_error("`old_text` not found in target file; read the file first with `workspace_read_file`.")
-        updated = cur.replace(old_t, new_t, 1)
-        tmp_p = f"{target}.tmp_{os.getpid()}"
-        with open(tmp_p, "w", encoding="utf-8") as fh:
-            fh.write(updated)
-        os.replace(tmp_p, target)
-        return {"status": "ok", "mode": "replace_text", "file_path": target, "bytes_written": len(updated.encode("utf-8"))}
+    current = ""
+    if mode != "write" and os.path.exists(target):
+        with open(target, "rb") as fh:
+            raw = fh.read()
+        try:
+            current = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            current = "\x00"
+        if "\x00" in current:
+            return tool_error(f"'{name}' is not UTF-8 text, so changing a part of it could damage the rest. Nothing was changed.", code="NOT_A_TEXT_FILE")
+    elif replacing:
+        return tool_error(f"Cannot replace text: file does not exist: {target}", code="FILE_NOT_FOUND")
 
-    content = str(args.get("content") or "")
-    if mode == "append":
-        with open(target, "a", encoding="utf-8") as fh:
-            fh.write(content)
-    else:
-        tmp_p = f"{target}.tmp_{os.getpid()}"
-        with open(tmp_p, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.replace(tmp_p, target)
+    newline = "\r\n" if current.count("\r\n") * 2 > current.count("\n") else "\n"
 
-    return {"status": "ok", "mode": mode, "file_path": target, "connected_folder": cf.label if cf else ""}
+    def in_file_style(value: str) -> str:
+        """Added text gets the line endings that the file already uses."""
+        return value.replace("\r\n", "\n").replace("\n", newline) if "\n" in current else value
+
+    extra: dict[str, Any] = {}
+    if replacing:
+        old_text = str(args["old_text"])
+        old_text = old_text if old_text in current else in_file_style(old_text)
+        found = current.count(old_text)
+        if not found:
+            return tool_error("`old_text` not found in target file; read the file first with `workspace_read_file`.", code="TEXT_NOT_FOUND")
+        text = current.replace(old_text, in_file_style(text), 1)
+        extra["matches_found"] = found
+        if found > 1:
+            extra["note"] = f"Only the first of {found} matches was replaced."
+    elif mode == "append":
+        text = current + in_file_style(text)
+
+    data = text.encode("utf-8", errors="replace")
+    try:
+        with work_folder(os.path.dirname(target)) as folder:
+            new_file = os.path.join(folder, name)
+            with open(new_file, "wb") as fh:
+                fh.write(data)
+            if os.path.exists(target):
+                shutil.copymode(target, new_file)
+            os.replace(new_file, target)
+    except OSError as exc:
+        in_use = [lyr.name() for lyr in layers_on_paths([target])]
+        return tool_error(f"Could not write '{name}': {exc}. Nothing was changed.", code="FILE_IN_USE",
+                          suggestion=f"The file is used by the layer {quoted(in_use)}." if in_use else "Another program may be using the file.")
+    return {
+        "status": "ok",
+        "mode": mode,
+        "file_path": target,
+        "connected_folder": cf.label if cf else "",
+        "bytes_written": len(data),
+        **extra,
+    }
+
+
+def _same_file(a: str, b: str) -> bool:
+    return norm_path_key(a) == norm_path_key(b) or (os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b))
+
+
+def _unsaved_error(layer_names: list[str]) -> dict[str, Any]:
+    return tool_error(f"Layer {quoted(layer_names)} has unsaved edits in this file. Nothing was changed.", code="UNSAVED_EDITS",
+                      suggestion="Ask the user to save or discard these edits first.")
+
+
+def _target_name(source_name: str, wanted: str) -> str | None:
+    """File name for a copy or move. A missing extension is added; None when it would claim another data type."""
+    old, new = (_SAME_TYPE.get(e, e) for e in (file_extension(source_name), file_extension(wanted)))
+    if new == old or (old in _TEXT_EXTS and new in _TEXT_EXTS):
+        return wanted
+    if new in _DATA_EXTS or (old in _DATA_EXTS and new in _TEXT_EXTS):
+        return None
+    return wanted + os.path.splitext(source_name)[1] if not new or old in _DATA_EXTS else wanted
+
+
+def _delete_files(src: str) -> dict[str, Any]:
+    from qgis.core import QgsProject
+
+    layers = layers_on_paths(dataset_files(src))
+    unsaved = unsaved_edits(layers)
+    if unsaved:
+        return _unsaved_error(unsaved)
+    released = detach_layers(layers)
+    release_qgis_handle()
+    files = dataset_files(src)  # listed again: a -wal file is gone once its GeoPackage is closed
+    deleted: list[str] = []
+    if not any(is_in_use(p) for p in files):
+        for path in files:
+            if not move_to_trash(path):
+                break
+            deleted.append(os.path.basename(path))
+    if len(deleted) < len(files):
+        reattach_canvas_layers(released)
+        state = f"Already in the Recycle Bin: {quoted(deleted)}; restore them there to undo this." if deleted else "Nothing was deleted."
+        return tool_error(f"Could not move '{os.path.basename(src)}' to the Recycle Bin. {state}", code="DELETE_FAILED",
+                          suggestion="Another program may be using it, or this drive has no Recycle Bin. The user can delete it in the file manager.")
+    QgsProject.instance().removeMapLayers([r["layer"].id() for r in released])
+    return {
+        "status": "ok",
+        "action": "delete",
+        "deleted_files": deleted,
+        "in_recycle_bin": True,
+        "removed_layers": [r["name"] for r in released],
+    }
+
+
+def _copy_or_move(action: str, src: str, dst_raw: str, overwrite: bool, settings: SettingsStore) -> dict[str, Any]:
+    name, is_folder = os.path.basename(src), os.path.isdir(src)
+    # A new name without a folder stays in the folder of the file
+    wanted = os.path.join(os.path.dirname(src), dst_raw) if action == "rename" and not re.search(r"[\\/]", dst_raw) else dst_raw
+    dst, _, err = resolve_in_connected_folders(wanted, require_write=True, settings=settings)
+    if err:
+        return tool_error(err, code="FOLDER_PERMISSION_DENIED")
+    asked = os.path.basename(os.path.normpath(wanted))
+    if os.path.normcase(asked) == os.path.normcase(os.path.basename(dst)):
+        dst = os.path.join(os.path.dirname(dst), asked)  # an existing file is resolved with its old upper and lower case
+    into_folder = (os.path.isdir(dst) or dst_raw.endswith(("/", "\\"))) and not in_geodatabase(dst)
+    if action != "rename" and into_folder and not _same_file(src, dst):
+        dst = os.path.join(dst, name)
+    if in_geodatabase(os.path.dirname(dst)):
+        return tool_error("Files cannot be put into an Esri File Geodatabase (.gdb). Nothing was changed.", code="UNSUPPORTED_TARGET")
+    if not is_folder or file_extension(name) == ".gdb":
+        new_name = _target_name(name, os.path.basename(dst))
+        if new_name is None:
+            return tool_error(f"Renaming does not convert data: '{name}' cannot become '{os.path.basename(dst)}'.", code="NOT_A_CONVERSION",
+                              suggestion="Use `export_layer` to write the data as another file type.")
+        dst = os.path.join(os.path.dirname(dst), new_name)
+    if _same_file(src, dst) and (action == "copy" or os.path.basename(dst) == name):
+        return tool_error("Source and destination are the same.", code="SOURCE_IS_TARGET")
+    if is_folder and is_subpath(dst, src) and not _same_file(src, dst):
+        return tool_error("A folder cannot be put into itself.", code="SOURCE_IS_TARGET")
+
+    files = dataset_files(src)
+    old = [p for p in dataset_files(dst) if os.path.lexists(p) and not any(_same_file(p, f) for f in files)]
+    if old and (not overwrite or any(os.path.isdir(p) for p in old)):
+        folders = " Folders are never merged or replaced." if any(os.path.isdir(p) for p in old) else ""
+        return tool_error(f"{quoted([os.path.basename(p) for p in old])} already exists in {os.path.dirname(dst)}. Nothing was changed.{folders}",
+                          code="FILE_EXISTS", suggestion="Ask the user, then use another name" + ("." if folders else " or pass overwrite=true."))
+    source_layers, old_layers = layers_on_paths(files), layers_on_paths(old)
+    unsaved = unsaved_edits(old_layers if action == "copy" else [*source_layers, *old_layers])
+    if unsaved:
+        return _unsaved_error(unsaved)
+
+    moving = [] if action == "copy" else detach_layers(source_layers)
+    replaced = detach_layers(old_layers)
+    release_qgis_handle()
+    files, old = dataset_files(src), [p for p in old if os.path.lexists(p)]  # closing a GeoPackage removes its -wal file
+    targets = renamed_files(files, dst)
+    problem, code, left = "", "", []
+    try:
+        with work_folder(os.path.dirname(dst)) as folder:
+            if action == "copy":
+                copies = renamed_files(files, os.path.join(folder, os.path.basename(dst)))
+                copy_dataset(files, copies)
+                swap_files([(c, t) for c, t in zip(copies, targets) if os.path.lexists(c)], old)
+            else:
+                left = swap_files(list(zip(files, targets)), old)
+    except HalfDoneError as exc:
+        problem, code = str(exc), "FILE_OPERATION_FAILED"
+    except OSError as exc:
+        problem, code = f"{exc}. Nothing was changed.", "FILE_IN_USE" if isinstance(exc, PermissionError) else "FILE_OPERATION_FAILED"
+    if problem:
+        reattach_canvas_layers(moving + replaced)
+        return tool_error(f"Could not {action} '{name}': {problem}", code=code,
+                          suggestion="Another program may be using the file; close it there and try again." if code == "FILE_IN_USE" else "")
+    relinked = reattach_canvas_layers(moving, moved=dict(zip(files, targets))) + reattach_canvas_layers(replaced, same_content=False)
+    result = {
+        "status": "ok",
+        "action": action,
+        "path": dst,
+        "affected_files": [os.path.basename(t) for t in targets if os.path.lexists(t)],
+        "relinked_layers": relinked,
+    }
+    notes = []
+    not_copied = unsaved_edits(source_layers) if action == "copy" else []
+    if not_copied:
+        notes.append(f"The copy holds the saved data only; unsaved edits of the layer {quoted(not_copied)} are not included.")
+    if left:
+        notes.append(f"Everything is in the new place, but the original could not be removed and was left as {quoted(left)}.")
+    lost = [lyr.name() for lyr in old_layers if not lyr.isValid()]
+    if lost:
+        notes.append(f"The layer {quoted(lost)} finds no data in the new file.")
+    return {**result, "note": " ".join(notes)} if notes else result
 
 
 def _manage_files(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    action = str(args.get("action") or "").strip().lower()
-    src_raw = str(args.get("source_path") or args.get("path") or "").strip()
+    action = args["action"]
+    src_raw = str(args.get("source_path") or "").strip()
+    dst_raw = str(args.get("destination_path") or "").strip()
+    if not src_raw or (not dst_raw and action in ("copy", "move", "rename")):
+        return tool_error(f"Provide `{'destination_path' if src_raw else 'source_path'}` for '{action}'.", code="MISSING_PATH")
     src, _, err = resolve_in_connected_folders(src_raw, require_write=True, settings=settings)
     if err:
         return tool_error(err, code="FOLDER_PERMISSION_DENIED")
 
     if action == "mkdir":
-        os.makedirs(src, exist_ok=True)
+        try:
+            os.makedirs(src, exist_ok=True)
+        except OSError as exc:
+            return tool_error(f"Could not create the folder: {exc}", code="FILE_OPERATION_FAILED")
         return {"status": "ok", "action": "mkdir", "path": src}
 
-    if not os.path.exists(src):
-        return tool_error(f"Source path does not exist: {src}")
-
-    bundled = _bundle_dataset_files(src)
-
+    if not os.path.lexists(src):
+        return tool_error(f"Source path does not exist: {src}", code="FILE_NOT_FOUND")
+    if action != "copy":
+        for cf in ConnectedFolderStore(settings).list_folders():
+            if is_subpath(cf.path, src):
+                return tool_error(f"'{src}' is or contains the Connected Folder '{cf.label}', so it is never deleted, moved or renamed.",
+                                  code="PROTECTED_FOLDER", suggestion="Name the file or subfolder inside it.")
     if action == "delete":
-        detached = detach_locked_canvas_layers(bundled)
-        try:
-            release_qgis_handle()
-            for p in bundled:
-                if os.path.isdir(p):
-                    _delete_dir_tree(p)
-                elif os.path.exists(p):
-                    os.unlink(p)
-        finally:
-            reattach_canvas_layers(detached)
-        return {"status": "ok", "action": "delete", "deleted_files": [os.path.basename(p) for p in bundled]}
-
-    dst_raw = str(args.get("destination_path") or "").strip()
-    dst, _, d_err = resolve_in_connected_folders(dst_raw, require_write=True, settings=settings)
-    if d_err:
-        return tool_error(d_err, code="FOLDER_PERMISSION_DENIED")
-
-    overwrite = bool(args.get("overwrite", False))
-    if os.path.exists(dst) and not os.path.isdir(dst) and not overwrite:
-        return tool_error(f"Destination '{dst}' already exists. Pass `overwrite=True` to replace it.")
-
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    dst_dir = dst if os.path.isdir(dst) else os.path.dirname(dst)
-    dst_stem = os.path.splitext(os.path.basename(src))[0] if os.path.isdir(dst) else os.path.splitext(os.path.basename(dst))[0]
-    src_stem = os.path.splitext(os.path.basename(src))[0]
-
-    detached = detach_locked_canvas_layers(bundled + [dst])
-    moved_files: list[str] = []
-    try:
-        release_qgis_handle()
-        for p in bundled:
-            base = os.path.basename(p)
-            suffix = base[len(src_stem) :] if base.lower().startswith(src_stem.lower()) else os.path.splitext(base)[1]
-            out_p = os.path.join(dst_dir, dst_stem + suffix)
-            if action == "copy":
-                if os.path.isdir(p):
-                    shutil.copytree(p, out_p, dirs_exist_ok=overwrite)
-                else:
-                    shutil.copy2(p, out_p)
-            elif action in ("move", "rename"):
-                if overwrite and os.path.isfile(out_p):
-                    os.unlink(out_p)
-                shutil.move(p, out_p)
-            moved_files.append(os.path.basename(out_p))
-    finally:
-        reattach_canvas_layers(detached)
-
-    return {"status": "ok", "action": action, "affected_files": moved_files}
+        return _delete_files(src)
+    return _copy_or_move(action, src, dst_raw, arg_flag(args, "overwrite"), settings)
 
 
 def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
 
-    src_raw = str(args.get("source_path") or args.get("path") or "").strip()
+    src_raw = str(args.get("source_path") or "").strip()
     src_path, cf, err = resolve_in_connected_folders(src_raw, require_write=False, settings=settings)
     if err:
         return tool_error(err, code="FOLDER_ACCESS_DENIED")
@@ -505,76 +631,48 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
     }
 
 
+@export_tool
 def _export_to_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsVectorFileWriter
+    def writable(path: str) -> tuple[str, str]:
+        resolved, folder, err = resolve_in_connected_folders(path, require_write=True, settings=settings)
+        if err:
+            raise ExportError(err, "FOLDER_PERMISSION_DENIED")
+        return resolved, folder.label if folder else ""
 
-    raw_out = str(args.get("output_path") or args.get("path") or "").strip()
-    out_path, cf, err = resolve_in_connected_folders(raw_out, require_write=True, settings=settings)
-    if err:
-        return tool_error(err, code="FOLDER_PERMISSION_DENIED")
+    out_path, label = writable(str(args.get("output_path") or "").strip())
+    wanted = str(args.get("format") or "").strip().lower().lstrip(".")
+    wanted = f".{wanted}" if wanted else ""
+    as_folder = os.path.isdir(out_path) or not file_extension(out_path)
+    ext = (wanted or ".gpkg") if as_folder else file_extension(out_path)
+    check_file_type(ext, wanted)
+    overwrite, selected_only = arg_flag(args, "overwrite"), arg_flag(args, "selected_only")
+    layers = vector_layers(layer_refs(args.get("layers")), selected_only)
+    options = {"overwrite": overwrite, "selected_only": selected_only, "crs": output_crs(args.get("target_crs"), layers, ext)}
+    names = [sanitize_windows_filename(lyr.name(), fallback=f"layer_{i}") for i, lyr in enumerate(layers, 1)]
 
-    fmt = str(args.get("format") or "gpkg").strip().lower().lstrip(".")
-    refs = [str(x).strip() for x in (args.get("layers") or []) if str(x).strip()]
-    proj = QgsProject.instance()
-    layers = [resolve_qgis_layer(r) for r in refs if resolve_qgis_layer(r) is not None] if refs else [
-        lyr for lyr in proj.mapLayers().values() if is_vector_layer(lyr)
-    ]
-    if not layers:
-        return tool_error("No matching vector layers found to export.")
+    if ext == ".gpkg":
+        if as_folder:
+            out_path, _ = writable(os.path.join(out_path, ("exported_layers" if len(layers) > 1 else names[0]) + ext))
+        rows = export_tables([(lyr, n.lower()) for lyr, n in zip(layers, names)], out_path, **options)
+        files = [out_path]
+        styled = list(zip(layers, files)) if as_folder and len(layers) == 1 else []
+    else:
+        if as_folder:
+            present = {os.path.splitext(n)[0].lower() for n in os.listdir(out_path)} if os.path.isdir(out_path) else set()
+            files = [writable(os.path.join(out_path, n + ext))[0] for n in unique_names(names, avoid=present)]
+        elif len(layers) > 1:
+            raise ExportError(f"A {ext} file holds one layer, but {len(layers)} layers were given. Nothing was exported.",
+                              "UNSUPPORTED_FORMAT", "Give a folder as `output_path`, or a .gpkg file.")
+        else:
+            files = [out_path]
+        rows = export_files(list(zip(layers, files)), **options)
+        styled = list(zip(layers, files))
 
-    tcrs_s = str(args.get("target_crs") or "").strip()
-    tcrs = QgsCoordinateReferenceSystem(f"EPSG:{tcrs_s}" if tcrs_s.isdigit() else tcrs_s) if tcrs_s else None
-    drv_map = {"gpkg": "GPKG", "geojson": "GeoJSON", "shp": "ESRI Shapefile", "fgb": "FlatGeobuf", "csv": "CSV"}
-    driver = drv_map.get(fmt, "GPKG")
-
-    is_single_gpkg = fmt == "gpkg" and (out_path.lower().endswith(".gpkg") or len(layers) > 1)
-    if is_single_gpkg and not out_path.lower().endswith(".gpkg"):
-        out_path = os.path.join(out_path, "exported_layers.gpkg")
-
-    os.makedirs(os.path.dirname(out_path) if os.path.splitext(out_path)[1] else out_path, exist_ok=True)
-    written: list[str] = []
-
-    detached = detach_locked_canvas_layers([out_path])
-    try:
-        if is_single_gpkg and os.path.exists(out_path) and bool(args.get("overwrite", True)):
-            release_qgis_handle()
-            try:
-                os.remove(out_path)
-            except OSError:
-                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 540)
-
-        for idx, lyr in enumerate(layers):
-            if not is_vector_layer(lyr):
-                continue
-            safe_name = sanitize_windows_filename(lyr.name(), fallback=f"layer_{idx+1}")
-            dst_file = out_path if is_single_gpkg else (
-                out_path if os.path.splitext(out_path)[1] else os.path.join(out_path, f"{safe_name}.{fmt}")
-            )
-            opts = QgsVectorFileWriter.SaveVectorOptions()
-            opts.driverName = driver
-            opts.fileEncoding = "UTF-8"
-            opts.onlySelectedFeatures = bool(args.get("selected_only", False))
-            if is_single_gpkg:
-                opts.layerName = safe_name.lower()
-                opts.actionOnExistingFile = (
-                    QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
-                    if (idx > 0 and os.path.exists(dst_file))
-                    else QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
-                )
-            if tcrs is not None and tcrs.isValid() and tcrs != lyr.crs():
-                opts.ct = QgsCoordinateTransform(lyr.crs(), tcrs, proj.transformContext())
-
-            rc, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(lyr, dst_file, proj.transformContext(), opts)
-            if rc != QgsVectorFileWriter.WriterError.NoError:
-                return tool_error(f"Export failed for '{lyr.name()}': {msg}")
-            if bool(args.get("save_qml_style", True)) and not is_single_gpkg:
-                lyr.saveNamedStyle(os.path.splitext(dst_file)[0] + ".qml")
-            if dst_file not in written:
-                written.append(dst_file)
-    finally:
-        reattach_canvas_layers(detached)
-
-    return {"status": "ok", "connected_folder": cf.label if cf else "", "files_written": written}
+    notes = file_notes(ext)
+    if arg_flag(args, "save_qml_style", True):
+        for layer, path in styled:
+            notes += save_style(layer, path, overwrite)
+    return {"status": "ok", "connected_folder": label, "files_written": files, "exported": rows, "notes": notes}
 
 
 def register_workspace_folder_tools(registry: ToolRegistry, settings: SettingsStore) -> None:
@@ -630,15 +728,17 @@ def register_workspace_folder_tools(registry: ToolRegistry, settings: SettingsSt
         name="workspace_write_file",
         category="workspace",
         danger="write",
-        description="Create, overwrite, append, or surgically replace text in a script, SQL, QML/SLD style, Markdown, JSON, or CSV file inside a Read & Write Connected Folder.",
+        dynamic_danger=overwrite_danger,
+        description="Create a script, SQL, QML/SLD style, Markdown, JSON, or CSV file inside a Read & Write Connected Folder, append to it, or surgically replace text in it. Text files only; use an export tool for GIS data.",
         parameters={
             "type": "object",
             "properties": {
                 "file_path": {"type": "string", "description": "Target file path inside a Read & Write Connected Folder."},
                 "mode": {"type": "string", "enum": ["write", "append", "replace_text"], "description": "Write mode (default 'write')."},
-                "content": {"type": "string", "description": "Full text for 'write' or 'append'."},
-                "old_text": {"type": "string", "description": "Exact substring to replace when mode='replace_text'."},
-                "new_text": {"type": "string", "description": "Replacement substring when mode='replace_text'."},
+                "overwrite": {"type": "boolean", "description": "For 'write': replace an existing file (default false). Only when the user asked for it."},
+                "content": {"type": "string", "accepts_json": True, "description": "Full text for 'write' or 'append'."},
+                "old_text": {"type": "string", "accepts_json": True, "description": "Exact text to replace when mode='replace_text' (the first match is replaced)."},
+                "new_text": {"type": "string", "accepts_json": True, "description": "New text when mode='replace_text'; an empty text deletes the old one."},
             },
             "required": ["file_path"],
         },
@@ -648,15 +748,15 @@ def register_workspace_folder_tools(registry: ToolRegistry, settings: SettingsSt
         name="workspace_manage_files",
         category="workspace",
         danger="write",
-        dynamic_danger=lambda a: "destructive" if str(a.get("action") or "").lower() == "delete" else "write",
-        description="Create directories or copy, move, rename, or delete files/GIS datasets inside Read & Write Connected Folders with automatic Shapefile/raster sidecar bundling and Windows NTFS file-lock protection.",
+        dynamic_danger=lambda a: "destructive" if str(a.get("action") or "").strip().lower() == "delete" else overwrite_danger(a),
+        description="Create directories or copy, move, rename, or delete files/GIS datasets inside Read & Write Connected Folders. Shapefile/raster side files follow automatically, loaded layers stay linked, and deleted files go to the Recycle Bin.",
         parameters={
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["mkdir", "copy", "move", "rename", "delete"], "description": "File management operation."},
                 "source_path": {"type": "string", "description": "Source path (or directory to create for 'mkdir')."},
-                "destination_path": {"type": "string", "description": "Destination path for copy/move/rename."},
-                "overwrite": {"type": "boolean", "description": "Overwrite destination if it exists (default false)."},
+                "destination_path": {"type": "string", "description": "Destination path for copy/move/rename. An existing folder receives the file; for 'rename' a plain name stays in the same folder."},
+                "overwrite": {"type": "boolean", "description": "Replace an existing destination file (default false). Only when the user asked for it."},
             },
             "required": ["action", "source_path"],
         },
@@ -688,17 +788,18 @@ def register_workspace_folder_tools(registry: ToolRegistry, settings: SettingsSt
         name="workspace_export_to_folder",
         category="workspace",
         danger="write",
-        description="Export one or more QGIS vector layers to a Read & Write Connected Folder (.gpkg, .geojson, .shp, .fgb, .csv) with optional CRS reprojection, .qml style sidecars, and Windows NTFS lock protection.",
+        dynamic_danger=overwrite_danger,
+        description="Export one or more QGIS vector layers to a Read & Write Connected Folder (.gpkg, .geojson, .shp, .fgb, .csv, .kml, .xlsx) with optional CRS reprojection and .qml style files. In an existing GeoPackage only the tables of these layers are added; other tables stay as they are.",
         parameters={
             "type": "object",
             "properties": {
-                "output_path": {"type": "string", "description": "Destination file or folder path inside a Read & Write Connected Folder."},
+                "output_path": {"type": "string", "description": "Destination file or folder path inside a Read & Write Connected Folder. The extension of a file decides its type; several layers need a folder or a .gpkg file."},
                 "layers": {"type": "array", "items": {"type": "string"}, "description": "Optional list of layer names/IDs (defaults to all vector layers)."},
-                "format": {"type": "string", "enum": ["gpkg", "geojson", "shp", "fgb", "csv"], "description": "Export format (default 'gpkg')."},
+                "format": {"type": "string", "enum": ["gpkg", "geojson", "shp", "fgb", "csv", "kml", "xlsx"], "description": "File type when `output_path` is a folder (default 'gpkg')."},
                 "target_crs": {"type": "string", "description": "Optional target EPSG code."},
                 "selected_only": {"type": "boolean", "description": "Export selected features only (default false)."},
                 "save_qml_style": {"type": "boolean", "description": "Save companion .qml style on standalone exports (default true)."},
-                "overwrite": {"type": "boolean", "description": "Allow overwriting existing output files (default true)."},
+                "overwrite": {"type": "boolean", "description": "Replace existing tables (GeoPackage) or files of the same name (default false). Only when the user asked for it."},
             },
             "required": ["output_path"],
         },

@@ -50,7 +50,7 @@ MAX_ACTIVITY = 200
 SHORT_PERMISSION_LABELS = {
     "ask": "Ask · read only",
     "careful": "Careful · approve each change",
-    "autopilot": "Autopilot · no approval",
+    "autopilot": "Autopilot · asks only if risky",
 }
 
 _GREEN, _AMBER, _GREY, _RED = "#16A34A", "#D97706", "#9CA3AF", "#DC2626"
@@ -240,7 +240,8 @@ class McpDockPanel(_BaseDock):
         self._cb_perm = QComboBox(root)
         for key, _label in PERMISSION_MODES:
             self._cb_perm.addItem(SHORT_PERMISSION_LABELS.get(key, key), key)
-        self._cb_perm.setToolTip("Ask = read-only · Careful = approve each change in QGIS · Autopilot = no questions")
+        self._cb_perm.setToolTip("Ask = read-only · Careful = approve each change in QGIS · Autopilot = asks only before it "
+                                 "uses files outside your folders, loses unsaved work or runs code")
         self._cb_perm.currentIndexChanged.connect(self._on_perm_changed)
         grid.addWidget(self._cb_perm, 2, 1, 1, 2)
         grid.setColumnStretch(1, 1)

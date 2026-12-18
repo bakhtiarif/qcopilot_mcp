@@ -13,6 +13,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .approval import Notice
+from .arguments import check_arguments
+
 # 9 Slim Always-Active Core Tools; specialist & macro tools auto-load via INTENT_ROUTER_RULES or search_qgis_tools
 CORE_ACTIVE_TOOLS: tuple[str, ...] = (
     "get_project_context",
@@ -83,6 +86,8 @@ INTENT_ROUTER_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     ),
 )
 
+DANGER_LEVELS = ("read", "write", "destructive")
+
 _ALLOWED_SCHEMA_KEYS = frozenset({
     "type", "properties", "required", "items", "enum", "description",
     "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength",
@@ -97,6 +102,20 @@ def tool_error(message: str, code: str = "TOOL_ERROR", suggestion: str = "", **f
     if facts:
         out["facts"] = facts
     return out
+
+
+def arg_flag(args: dict[str, Any], name: str, default: bool = False) -> bool:
+    """Yes/no argument of a tool call; some models send the text "false", which Python would take as true."""
+    value = (args or {}).get(name)
+    if isinstance(value, str):
+        value = value.strip().lower()
+        return default if value in ("", "none", "null") else value not in ("false", "0", "no", "off")
+    return default if value is None else bool(value)
+
+
+def overwrite_danger(args: dict[str, Any]) -> str:
+    """Danger level of a tool that replaces existing work only when asked to, with overwrite=true or replace=true."""
+    return "destructive" if arg_flag(args, "overwrite") or arg_flag(args, "replace") else "write"
 
 
 def sanitize_schema(schema: dict[str, Any], provider_kind: str = "custom") -> dict[str, Any]:
@@ -134,6 +153,16 @@ class ToolSpec:
     always_confirm: bool = False
     approval_key: Callable[[dict[str, Any]], str] | None = None
     precheck: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    notices: Callable[[dict[str, Any]], list[Notice]] | None = None
+
+    def check(self, args: Any, *, internal: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """(arguments that match the schema, error dict to return instead of running the tool or None)."""
+        clean, problems = check_arguments(self.parameters, args, internal=internal)
+        if not problems:
+            return clean, None
+        names = ", ".join((self.parameters or {}).get("properties") or {})
+        return clean, tool_error(f"Invalid arguments for `{self.name}`: {'; '.join(problems[:8])}. Nothing was run.", code="BAD_ARGUMENT",
+                                 suggestion=f"Correct these arguments and call the tool again. It accepts: {names}.")
 
     def run_precheck(self, args: dict[str, Any]) -> dict[str, Any] | None:
         """Error dict to return BEFORE any approval dialog, or None to go on (fails closed)."""
@@ -147,14 +176,24 @@ class ToolSpec:
             return res
         return None
 
+    def collect_notices(self, args: dict[str, Any]) -> list[Notice]:
+        """What the user must know before this call, such as unsaved work that it throws away. Main thread only."""
+        if self.notices is None:
+            return []
+        try:
+            return list(self.notices(args))
+        except Exception:
+            return [Notice("This call could not be checked. It may throw away unsaved work or run code.")]
+
     def approval_name(self, args: dict[str, Any]) -> str | None:
-        """Key under which "Allow for this session" is remembered for this call.
+        """Key under which "Allow for this session" is remembered: this tool, its action and the danger level.
 
         None when a custom ``approval_key`` raises or returns no usable key: the call then
         fails closed (it can never be session-approved, so the user is asked every time).
         """
         if self.approval_key is None:
-            return self.name
+            action = [str(args[name]).strip().lower() for name in ("action", "mode", "algorithm") if args.get(name)]
+            return ":".join([self.name, *action, self.effective_danger(args)])
         try:
             key = self.approval_key(args or {})
         except Exception:
@@ -162,12 +201,14 @@ class ToolSpec:
         return key if isinstance(key, str) and key else None
 
     def effective_danger(self, args: dict[str, Any]) -> str:
-        if self.dynamic_danger is not None:
-            try:
-                return str(self.dynamic_danger(args or {}))
-            except Exception:
-                return self.danger
-        return self.danger
+        """Danger level of this call. `args` are checked arguments; when the level is unclear, the call counts as destructive."""
+        if self.dynamic_danger is None:
+            return self.danger
+        try:
+            level = self.dynamic_danger(args or {})
+        except Exception:
+            level = ""
+        return level if level in DANGER_LEVELS else "destructive"
 
 
 META_DISCOVERY_TOOLS: tuple[dict[str, Any], ...] = (
@@ -233,10 +274,9 @@ class ToolRegistry:
         spec = self._tools.get(name)
         if spec is None:
             return tool_error(f"Unknown tool '{name}'. Call `search_qgis_tools` to find valid tool names.", code="UNKNOWN_TOOL")
-        call_args = dict(args or {})
-        declared_props = (spec.parameters.get("properties") or {}) if isinstance(spec.parameters, dict) else {}
-        if "step_label" in call_args and "step_label" not in declared_props:
-            call_args.pop("step_label", None)
+        call_args, error = spec.check(args, internal=True)
+        if error is not None:
+            return error
         res = spec.handler(call_args)
         return res if isinstance(res, dict) else {"result": res}
 
@@ -307,7 +347,7 @@ class ToolRegistry:
                     "step_label",
                     {
                         "type": "string",
-                        "description": "4-9 word progress label in the user's language using natural GIS terms.",
+                        "description": "4-9 word progress label in English using natural GIS terms.",
                     },
                 )
                 clean_params = {**clean_params, "type": "object", "properties": props}

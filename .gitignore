@@ -19,3 +19,6 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# Written by QGIS when the tests run
+symbology-style.db

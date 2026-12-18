@@ -56,14 +56,15 @@ def recommend_projected_crs(
     in_indonesia = (94.0 <= lon_c <= 142.0) and (-12.5 <= lat_c <= 7.5)
     datum_note = ""
     if in_indonesia:
-        if not is_north and 46 <= zone_c <= 54:
-            srgi_epsg = f"EPSG:{9481 + (zone_c - 46)}"
-        elif is_north and 46 <= zone_c <= 54:
-            srgi_epsg = f"EPSG:{9471 + (zone_c - 46)}"
+        # EPSG defines SRGI2013 / UTM only for zones 46N-52N (9476-9482) and 47S-54S (9487-9494)
+        if is_north and 46 <= zone_c <= 52:
+            srgi_crs = f"EPSG:{9430 + zone_c} / geographic EPSG:9470"
+        elif not is_north and 47 <= zone_c <= 54:
+            srgi_crs = f"EPSG:{9440 + zone_c} / geographic EPSG:9470"
         else:
-            srgi_epsg = "EPSG:9468"
+            srgi_crs = "geographic EPSG:9470"
         datum_note = (
-            f"Indonesia datum note: Official BIG national datasets use SRGI2013 ({srgi_epsg} / geographic EPSG:9468); "
+            f"Indonesia datum note: Official BIG national datasets use SRGI2013 ({srgi_crs}); "
             f"WGS 84 UTM is {utm_epsg} (Zone {zone_c}{hemi})."
         )
 
@@ -265,10 +266,10 @@ def preflight_check_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str,
                     healed.append(f"parameters.{pk}: {note}")
 
     if tname == "run_processing":
-        alg_id = str(args.get("algorithm") or args.get("algorithm_id") or "").strip().lower()
+        alg_id = str(args.get("algorithm") or "").strip().lower()
         p = params if isinstance(params, dict) else {}
 
-        if alg_id in _METRIC_SENSITIVE_ALGS and not bool(args.get("_allow_degrees")):
+        if alg_id in _METRIC_SENSITIVE_ALGS:
             lyr = resolve_qgis_layer(p.get("INPUT"))
             if lyr is not None:
                 try:
@@ -365,7 +366,7 @@ DOMAIN_SKILL_PACKS: dict[str, tuple[tuple[str, ...], str]] = {
         (
             "[Skill Pack — Geodesy, CRS & Area/Distance Accuracy (ISO 19111 / PROJ)]\n"
             "- Never run metric distance/grid operations in degrees (`EPSG:4326`). Use `prepare_clean_layer` (auto-computes local UTM `EPSG:326xx/327xx` or multi-zone Equal-Area `EPSG:6933`).\n"
-            "- Compute authoritative polygon areas via ellipsoidal `QgsDistanceArea`; note Indonesia SRGI2013 (`EPSG:9468` / `EPSG:9481..9489`) when aligning BIG datasets."
+            "- Compute authoritative polygon areas via ellipsoidal `QgsDistanceArea`; note Indonesia SRGI2013 (geographic `EPSG:9470`, UTM north `EPSG:9476..9482`, UTM south `EPSG:9487..9494`) when aligning BIG datasets."
         ),
     ),
     "cartography_and_layout": (

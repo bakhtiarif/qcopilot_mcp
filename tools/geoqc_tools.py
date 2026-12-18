@@ -19,7 +19,6 @@ Dual-Engine Execution (Zero Mandatory External `pip`):
 
 from __future__ import annotations
 
-import logging
 
 import datetime
 import hashlib
@@ -28,21 +27,35 @@ import math
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
+from contextlib import closing
 from typing import Any
 
 from ..core.compat import (
     add_layer_cartographic,
-    detach_locked_canvas_layers,
+    close_connections,
     is_run_cancelled,
     is_vector_layer,
-    make_coord_transform,
+    layer_file,
+    layers_on_paths,
     qgs_field,
-    reattach_canvas_layers,
     release_qgis_handle,
     sanitize_windows_filename,
     to_sqlite_ro_uri,
 )
 from ..core.connected_folders import ConnectedFolderStore, resolve_in_connected_folders
+from ..core.qc_geometry import (
+    NODE_SIZE,
+    NOISE_WIDTH,
+    MetreScale,
+    RoadNetwork,
+    holes_in,
+    neighbour_pairs,
+    polygons_in,
+    solid_area,
+    with_gap,
+)
+from ..core.safe_export import ExportError, export_tables, export_tool, file_extension, plan_tables
 from ..core.settings import SettingsStore
 from ..core.spatial_harness import (
     detect_swapped_lat_lon,
@@ -50,9 +63,22 @@ from ..core.spatial_harness import (
     recommend_projected_crs,
     resolve_qgis_layer,
 )
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
 
 HAS_SHAPELY = False  # Strictly disabled: prevents dual-libgeos C++ ABI collision crashes inside QGIS!
+
+_AUDIT_FEATURES = 50000  # default of geoqc_audit_layer
+_FOLDER_FEATURES = 20000  # default of geoqc_audit_folder, for each dataset
+_MAX_AUDIT_FEATURES = 100000
+_MAX_REPAIR_FEATURES = 200000
+_MAX_GAP_VERTICES = 5_000_000  # finding gaps merges all polygons in one step that cannot be interrupted: some 15 s
+_MAX_ISSUES = 20000  # more problems than anybody works through; the audit stops there
+_MIN_OVERLAP_M2 = 1e-6
+_AT_ROAD_END = 0.001  # metres; a crossing this close to a road end has its node
+_SEVERITY_ORDER = {"critical": 0, "error": 1, "warning": 2, "info": 3}
+_REPORT_ROWS = 500  # rows for each dataset in the HTML report
+_FOLDER_REPORT_ROWS = 200  # the same for a folder, which has many datasets
+_REPORT_MARK = "GeoQC Spatial Quality Audit"  # every report has it; only such files are written over
 
 
 def _has_native_qgs_geos() -> bool:
@@ -85,17 +111,15 @@ def _qgs_geom_type_name(g: Any) -> str:
     return disp or "Geometry"
 
 
-def _qgs_rep_xy(g: Any) -> tuple[float, float]:
-    try:
-        pos = g.pointOnSurface()
-        if pos is None or pos.isEmpty():
-            pos = g.centroid()
-        if pos is not None and not pos.isEmpty():
-            pt = pos.asPoint()
-            return (float(pt.x()), float(pt.y()))
-    except Exception:
-        logging.getLogger("q_copilot_mcp").debug("Fallback representative point in %s", __name__)
-    return (0.0, 0.0)
+def _qgs_rep_xy(g: Any) -> tuple[float, float] | None:
+    """A point on the geometry to pin a finding to, or None when there is no such point."""
+    point = g.pointOnSurface()
+    if point.isNull() or point.isEmpty():
+        point = g.centroid()
+    if point.isNull() or point.isEmpty():
+        return None
+    xy = point.asPoint()
+    return (float(xy.x()), float(xy.y()))
 
 
 def _qgs_extract_rings_and_lines(g: Any) -> tuple[list[tuple[list[tuple[float, float]], bool]], bool, bool]:
@@ -178,7 +202,7 @@ GEOQC_REPEATED_FEATURE_CAP = 30.0
 GEOQC_INDONESIAN_PRESETS: dict[str, dict[str, Any]] = {
     "batas-administrasi": {
         "name": "batas-administrasi",
-        "label": "Batas Administrasi (Provinsi/Kabupaten/Kota/Kecamatan/Desa)",
+        "label": "Administrative Boundaries (Province/Regency/City/District/Village)",
         "expected_geometry_types": ("Polygon", "MultiPolygon"),
         "require_projected": True,
         "minimum_score": 80.0,
@@ -197,7 +221,7 @@ GEOQC_INDONESIAN_PRESETS: dict[str, dict[str, Any]] = {
     },
     "bidang-tanah": {
         "name": "bidang-tanah",
-        "label": "Bidang Tanah / Persil (Tanpa Cek Gap Lahan Belum Terdaftar)",
+        "label": "Land Parcels (No Gap Check for Unregistered Land)",
         "expected_geometry_types": ("Polygon", "MultiPolygon"),
         "require_projected": True,
         "minimum_score": 90.0,
@@ -217,7 +241,7 @@ GEOQC_INDONESIAN_PRESETS: dict[str, dict[str, Any]] = {
     },
     "kawasan-hutan": {
         "name": "kawasan-hutan",
-        "label": "Kawasan Hutan (Fungsi Kawasan Tidak Boleh Overlap)",
+        "label": "Forest Areas (Forest Functions Must Not Overlap)",
         "expected_geometry_types": ("Polygon", "MultiPolygon"),
         "require_projected": True,
         "minimum_score": 80.0,
@@ -236,7 +260,7 @@ GEOQC_INDONESIAN_PRESETS: dict[str, dict[str, Any]] = {
     },
     "jalan": {
         "name": "jalan",
-        "label": "Jaringan Jalan (Singlepart, Dangles, Overshoot/Undershoot, Segmen Pendek)",
+        "label": "Road Network (Singlepart, Dangles, Overshoot/Undershoot, Short Segments)",
         "expected_geometry_types": ("LineString", "MultiLineString"),
         "require_projected": True,
         "minimum_score": 80.0,
@@ -254,7 +278,7 @@ GEOQC_INDONESIAN_PRESETS: dict[str, dict[str, Any]] = {
     },
     "konsesi-kawasan-hutan": {
         "name": "konsesi-kawasan-hutan",
-        "label": "Konsesi vs Kawasan Hutan (Cross-Layer Must Not Intersect & Touch Review)",
+        "label": "Concessions vs Forest Areas (Cross-Layer Must Not Intersect & Touch Review)",
         "expected_geometry_types": ("Polygon", "MultiPolygon"),
         "require_projected": True,
         "requires_reference_layer": True,
@@ -520,37 +544,302 @@ def _find_spikes_in_ring(
 def _find_duplicate_or_close_vertices(
     coords: list[tuple[float, float]],
     *,
-    closed: bool,
     min_distance: float = 0.0,
+    anywhere: bool = False,
 ) -> tuple[list[tuple[float, float]], list[tuple[float, tuple[float, float]]]]:
+    """
+    Repeated vertices, and vertices less than `min_distance` apart. Only direct repeats count, because a line may
+    return to a point it has passed before. In a multipoint (`anywhere`) every repeat counts.
+    """
+    if anywhere:
+        seen: set[tuple[float, float]] = set()
+        return [pt for pt in coords if pt in seen or seen.add(pt)], []
     exact_dups: list[tuple[float, float]] = []
     near_dups: list[tuple[float, tuple[float, float]]] = []
-    if len(coords) < 2:
-        return exact_dups, near_dups
-    limit = len(coords) - 1 if (closed and len(coords) > 2 and coords[0] == coords[-1]) else len(coords)
-    seen: set[tuple[float, float]] = set()
-    for i in range(limit):
-        pt = (float(coords[i][0]), float(coords[i][1]))
-        if pt in seen:
+    for pt, nxt in zip(coords, coords[1:]):
+        d = math.hypot(nxt[0] - pt[0], nxt[1] - pt[1])
+        if d == 0.0:
             exact_dups.append(pt)
-        seen.add(pt)
-        if i + 1 < len(coords):
-            nxt = (float(coords[i + 1][0]), float(coords[i + 1][1]))
-            d = math.hypot(nxt[0] - pt[0], nxt[1] - pt[1])
-            if d == 0.0 and pt not in exact_dups:
-                exact_dups.append(pt)
-            elif 0.0 < d < min_distance:
-                near_dups.append((d, nxt))
+        elif d < min_distance:
+            near_dups.append((d, nxt))
     return exact_dups, near_dups
 
 
-def _pt_wkt(pt: tuple[float, float]) -> str:
-    return f"POINT ({pt[0]:.6f} {pt[1]:.6f})"
+def _pt_wkt(pt: tuple[float, float] | None) -> str:
+    """Pin position as WKT in the CRS of the layer; empty when a finding has no position."""
+    return f"POINT ({pt[0]:.12g} {pt[1]:.12g})" if pt is not None else ""
+
+
+def _enough(step: int, issues: list[Any]) -> bool:
+    """True when a check must stop: the user cancelled, or the list of problems is long enough."""
+    return len(issues) >= _MAX_ISSUES or (not step % 128 and is_run_cancelled())
 
 
 # ---------------------------------------------------------------------------
 # Core Dataset / WKT GeoQC Audit Engine
 # ---------------------------------------------------------------------------
+
+def _valid_polygons(shapes: Iterable[tuple[Any, Any]], partial: list[str]) -> list[tuple[Any, Any]]:
+    """(feature ID, polygon) pairs that can be compared. Invalid ones are made valid for the comparison only."""
+    usable, broken = [], 0
+    for fid, shape in shapes:
+        if not shape.isGeosValid():
+            shape = polygons_in(shape.makeValid())
+        if shape.isNull() or shape.isEmpty():
+            broken += 1
+        else:
+            usable.append((fid, shape))
+    if broken:
+        partial.append(f"{broken} invalid polygons could not be compared with their neighbours.")
+    return usable
+
+
+def _check_overlaps(
+    polygons: list[tuple[Any, Any]],
+    cfg: dict[str, Any],
+    metres: MetreScale,
+    layer_name: str,
+    issues: list[dict[str, Any]],
+    partial: list[str],
+) -> None:
+    min_area = max(_MIN_OVERLAP_M2, float(cfg.get("overlap_tolerance") or 0.01) ** 2)
+    failed = 0
+    for step, (i, j) in enumerate(neighbour_pairs([shape for _, shape in polygons])):
+        if _enough(step, issues):
+            break
+        (fid, shape), (other_fid, other) = polygons[i], polygons[j]
+        if not shape.intersects(other):
+            continue
+        shared = shape.intersection(other)
+        if shared.isNull():
+            failed += 1
+            continue
+        area = solid_area(shared, metres.of(shared))
+        if area > min_area:
+            issues.append(_make_issue(
+                code="TOP-NO_OVERLAP",
+                title="Polygon overlap",
+                message=f"Feature ID {fid} and ID {other_fid} overlap by {area:.3f} m².",
+                severity="error",
+                category="topology",
+                recommendation="Review the disputed boundary or clean the coverage with geoqc_repair_safely (mode='coverage').",
+                repair_risk="review",
+                pin_wkt=_pt_wkt(_qgs_rep_xy(shared)),
+                layer_name=layer_name,
+                feature_id=fid,
+                related_feature_id=other_fid,
+                metric_value=area,
+            ))
+    if failed:
+        partial.append(f"The overlap check failed for {failed} pairs of polygons.")
+
+
+def _check_gaps(
+    polygons: list[tuple[Any, Any]],
+    cfg: dict[str, Any],
+    metres: MetreScale,
+    layer_name: str,
+    issues: list[dict[str, Any]],
+    partial: list[str],
+) -> None:
+    from qgis.core import QgsGeometry
+
+    if len(polygons) < 2 or _enough(0, issues):
+        return
+    vertices = sum(shape.constGet().nCoordinates() for _, shape in polygons)
+    if vertices > _MAX_GAP_VERTICES:
+        partial.append(f"Gaps were not checked: that is only done up to {_MAX_GAP_VERTICES:,} vertices, and the polygons have {vertices:,}.")
+        return
+    merged = QgsGeometry.unaryUnion([shape for _, shape in polygons])
+    if merged.isNull():
+        partial.append(f"The gap check failed: {merged.lastError() or 'the polygons could not be merged'}.")
+        return
+    min_area = max(_MIN_OVERLAP_M2, float(cfg.get("gap_tolerance") or 0.01) ** 2)
+    for step, hole in enumerate(holes_in(merged)):
+        if _enough(step, issues):
+            return
+        area = solid_area(hole, metres.of(hole))
+        if area > min_area:
+            issues.append(_make_issue(
+                code="TOP-ENCLOSED_GAP",
+                title="Enclosed gap between polygons",
+                message=f"There is an enclosed gap of {area:.3f} m² between polygon boundaries.",
+                severity="error",
+                category="topology",
+                recommendation=(
+                    "A large gap may be an area that was not loaded (outside the selected area or filtered out); "
+                    "check this before closing it. Do not fill it automatically; fix the neighbouring boundaries by hand."
+                    if area > 10000.0 else
+                    "Close the boundary gap with Snapping or geoqc_repair_safely (mode='coverage')."
+                ),
+                repair_risk="review",
+                pin_wkt=_pt_wkt(_qgs_rep_xy(hole)),
+                layer_name=layer_name,
+                metric_value=area,
+            ))
+
+
+def _check_reference(
+    polygons: list[tuple[Any, Any]],
+    records: list[dict[str, Any]],
+    ref_name: str,
+    converted: bool,
+    cfg: dict[str, Any],
+    metres: MetreScale,
+    layer_name: str,
+    issues: list[dict[str, Any]],
+    partial: list[str],
+) -> None:
+    """Polygons that enter or touch a layer they must stay clear of."""
+    from qgis.core import QgsGeometry, QgsSpatialIndex
+
+    min_area = max(_MIN_OVERLAP_M2, float(cfg.get("overlap_tolerance") or 0.01) ** 2)
+    min_width = 0.001 if converted else NOISE_WIDTH  # a shared boundary differs slightly after a CRS conversion
+    references, index, failed = [], QgsSpatialIndex(), 0
+    for n, rec in enumerate(records):
+        shape = rec.get("qgeom")
+        if shape is None:
+            shape = QgsGeometry.fromWkt(str(rec.get("wkt") or ""))
+        if shape.isNull() or shape.isEmpty():
+            continue
+        if not shape.isGeosValid():
+            shape = shape.makeValid()
+        if shape.isNull():
+            failed += 1
+            continue
+        index.addFeature(len(references), shape.boundingBox())
+        references.append((rec.get("id", n + 1), shape))
+    step = 0
+    for fid, shape in polygons:
+        for slot in sorted(index.intersects(shape.boundingBox())):
+            step += 1
+            if _enough(step, issues):
+                return
+            ref_fid, ref_shape = references[slot]
+            if not shape.intersects(ref_shape):
+                continue
+            shared = shape.intersection(ref_shape)
+            if shared.isNull():
+                failed += 1
+                continue
+            scale = metres.of(shared)
+            area = solid_area(shared, scale, min_width)
+            conflict = area > min_area
+            length = 0.0 if conflict else metres.copy(shared, scale).length()
+            issues.append(_make_issue(
+                code="TOP-MUST_NOT_INTERSECT",
+                title=f"Spatial conflict with {ref_name}",
+                message=(
+                    f"Feature '{layer_name}' ID {fid} enters/overlaps '{ref_name}' ID {ref_fid} by {area:.3f} m²." if conflict else
+                    f"Feature '{layer_name}' ID {fid} touches (shared boundary {length:.2f} m) '{ref_name}' ID {ref_fid} — the boundary needs verification."
+                ),
+                severity="error" if conflict else "warning",
+                category="topology",
+                recommendation=f"Revise the boundary of '{layer_name}' or cut out an enclave so it is clear of '{ref_name}'.",
+                repair_risk="dangerous",
+                pin_wkt=_pt_wkt(_qgs_rep_xy(shared)),
+                layer_name=layer_name,
+                feature_id=fid,
+                related_feature_id=ref_fid,
+                metric_value=area if conflict else length,
+            ))
+    if failed:
+        partial.append(f"The comparison with '{ref_name}' failed for {failed} features.")
+
+
+def _check_network(
+    items: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    metres: MetreScale,
+    layer_name: str,
+    issues: list[dict[str, Any]],
+    partial: list[str],
+) -> None:
+    """Road ends that stop just short of another road, dead ends, and crossings without a node."""
+    from qgis.core import QgsGeometry, QgsSpatialIndex
+
+    dangle = float(cfg.get("dangle_tolerance_m") or 0.0)
+    short_of = float(cfg.get("overshoot_undershoot_tolerance_m") or 0.0)
+    joined = max(0.01, min(dangle, 0.05))
+    lines, index = [], QgsSpatialIndex()  # (feature ID, line, both ends)
+    for it in items:
+        if "Line" not in it["gtype"]:
+            continue
+        for pl in it["qgeom"].asMultiPolyline() if it["qgeom"].isMultipart() else [it["qgeom"].asPolyline()]:
+            if len(pl) >= 2:
+                line = QgsGeometry.fromPolylineXY(pl)
+                index.addFeature(len(lines), line.boundingBox())
+                lines.append((it["fid"], line, ((pl[0].x(), pl[0].y()), (pl[-1].x(), pl[-1].y()))))
+
+    for own, (fid, _, (first, last)) in enumerate(lines):
+        if _enough(own, issues):
+            return
+        for xy in (first, last) if first != last else ():  # a closed line, such as a roundabout, has no loose ends
+            near = [(metres.nearest(lines[o][1], xy)[0], o)
+                    for o in index.intersects(metres.box(xy, max(dangle, short_of, joined))) if o != own]
+            distance, other = min(near, default=(math.inf, -1))
+            if distance <= joined:
+                continue
+            if distance <= short_of:
+                issues.append(_make_issue(
+                    code="ROAD-UNDERSHOOT_OVERSHOOT",
+                    title="Road end not properly connected (undershoot/overshoot)",
+                    message=f"The end of segment ID {fid} is {distance:.3f} m from segment ID {lines[other][0]} (<= {short_of} m), which breaks routing connectivity.",
+                    severity=str(cfg.get("overshoot_undershoot_severity") or "error"),
+                    category="network",
+                    recommendation="Snap and node the road network with geoqc_repair_safely (mode='roads').",
+                    repair_risk="safe",
+                    pin_wkt=_pt_wkt(xy),
+                    layer_name=layer_name,
+                    feature_id=fid,
+                    related_feature_id=lines[other][0],
+                    metric_value=distance,
+                ))
+            elif dangle > 0.0:
+                issues.append(_make_issue(
+                    code="ROAD-DEAD_END",
+                    title="Dead-end/dangling road end (dangle)",
+                    message=f"The end of road segment ID {fid} is not connected to another segment at ({xy[0]:.10g}, {xy[1]:.10g}).",
+                    severity=str(cfg.get("dangle_severity") or "warning"),
+                    category="network",
+                    recommendation="Check whether this is a real dead end (cul-de-sac) or a digitizing break.",
+                    repair_risk="review",
+                    pin_wkt=_pt_wkt(xy),
+                    layer_name=layer_name,
+                    feature_id=fid,
+                ))
+
+    if not cfg.get("check_unnoded_intersections"):
+        return
+    failed = 0
+    for step, (i, j) in enumerate(neighbour_pairs([line for _, line, _ in lines])):
+        if _enough(step, issues):
+            return
+        (fid, line, ends), (other_fid, other_line, other_ends) = lines[i], lines[j]
+        if not line.intersects(other_line):
+            continue
+        shared = line.intersection(other_line)
+        failed += shared.isNull()
+        crossings = [xy for xy in ((p.x(), p.y()) for p in shared.constParts() if p.dimension() == 0)
+                     if all(metres.distance(xy, end) > _AT_ROAD_END for end in (*ends, *other_ends))]
+        if crossings:
+            places = f" ({len(crossings)} places)" if len(crossings) > 1 else ""
+            issues.append(_make_issue(
+                code="ROAD-UNNODED_INTERSECTION",
+                title="Road crossing without a node (unnoded crossing)",
+                message=f"Segments ID {fid} and ID {other_fid} cross without a connecting node{places}.",
+                severity="warning",
+                category="network",
+                recommendation="Node the crossing with geoqc_repair_safely (mode='roads') unless it is a flyover/underpass.",
+                repair_risk="review",
+                pin_wkt=_pt_wkt(crossings[0]),
+                layer_name=layer_name,
+                feature_id=fid,
+                related_feature_id=other_fid,
+            ))
+    if failed:
+        partial.append(f"The crossing check failed for {failed} pairs of roads.")
+
 
 def audit_wkt_records(
     records: list[dict[str, Any]],
@@ -563,13 +852,19 @@ def audit_wkt_records(
     preset: str = "auto",
     reference_records: list[dict[str, Any]] | None = None,
     reference_layer_name: str = "",
-    max_issues_returned: int = 250,
+    reference_converted: bool = False,
+    metres: MetreScale | None = None,
+    features_total: int | None = None,
+    partial_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Runs GeoQC v0.2.0 geometry, CRS/datum, topology, and road-network checks using
     QGIS's native C++ `QgsGeometry` GEOS + `QgsSpatialIndex` engine (zero external `shapely`
     dual-libgeos ABI risk and zero WKT-string precision drift), with a pure-Python WKT
     fallback for headless testing.
+
+    All geometries must be in the CRS of the layer; `metres` converts its units. `partial_reasons` says what the
+    caller could not read. Whatever is not checked is added there, and then the verdict is never PASS.
     """
     use_qgs = _has_native_qgs_geos()
     engine_lbl = (
@@ -580,35 +875,40 @@ def audit_wkt_records(
     preset_key = normalize_preset_name(preset)
     p_cfg = dict(GEOQC_INDONESIAN_PRESETS.get(preset_key, {}))
     issues: list[dict[str, Any]] = []
+    partial = list(partial_reasons or [])
+    metres = metres or MetreScale(degrees=is_geographic_degrees)
     n_features = len(records)
 
     crs_clean = str(crs_authid or "").strip()
     if not crs_clean or crs_clean.upper() == "UNKNOWN":
         issues.append(_make_issue(
             code="CRS-MISSING",
-            title="CRS belum terdefinisi",
-            message=f"Layer '{layer_name}' tidak memiliki definisi CRS yang valid.",
+            title="CRS is not defined",
+            message=(
+                f"Layer '{layer_name}' has no valid CRS definition. Its coordinates were read as "
+                f"{'degrees' if metres.degrees else 'metres'} for the checks that need metres."
+            ),
             severity="error",
             category="metadata",
-            recommendation="Tetapkan CRS resmi (misalnya SRGI 2013 / UTM zona lokal) sebelum analisis spasial.",
+            recommendation="Assign the correct CRS (e.g. the local UTM zone, or SRGI 2013 for Indonesian data) before spatial analysis.",
             repair_risk="review",
-            pin_wkt="POINT (0 0)",
+            pin_wkt="",
             layer_name=layer_name,
         ))
     elif is_geographic_degrees and p_cfg.get("require_projected", False):
-        rec_utm = recommend_projected_crs(*wgs84_bounds)["recommended_epsg"] if wgs84_bounds else "UTM lokal"
+        rec_utm = recommend_projected_crs(*wgs84_bounds)["recommended_epsg"] if wgs84_bounds else "the local UTM zone"
         issues.append(_make_issue(
             code="CRS-GEOGRAPHIC_METRIC_GUARD",
-            title="CRS geografis (derajat) pada preset metrik",
+            title="Geographic CRS (degrees) with a metric preset",
             message=(
-                f"Layer '{layer_name}' masih memakai CRS derajat ({crs_clean}), sedangkan preset '{preset_key}' "
-                f"memakai ambang metrik (meter/m²). Audit metrik dihitung otomatis di CRS terproyeksi ({rec_utm})."
+                f"Layer '{layer_name}' uses a CRS in degrees ({crs_clean}), but preset '{preset_key}' "
+                "uses metric thresholds (metres/m²). Distances and areas were converted to metres for the checks."
             ),
             severity="warning",
             category="metadata",
-            recommendation=f"Reproject layer '{layer_name}' ke {rec_utm} atau TM-3 sebelum produksi.",
+            recommendation=f"Reproject layer '{layer_name}' to {rec_utm} or another suitable projected CRS (e.g. TM-3 in Indonesia) before production use.",
             repair_risk="safe",
-            pin_wkt=_pt_wkt(((wgs84_bounds[0] + wgs84_bounds[2]) * 0.5, (wgs84_bounds[1] + wgs84_bounds[3]) * 0.5)) if wgs84_bounds else "POINT (0 0)",
+            pin_wkt="",
             layer_name=layer_name,
         ))
 
@@ -617,13 +917,13 @@ def audit_wkt_records(
         if swap_warn:
             issues.append(_make_issue(
                 code="CRS-AXIS_ORDER_SUSPECT",
-                title="Indikasi urutan sumbu koordinat terbalik (lat/lon swapped)",
+                title="Coordinate axes appear to be swapped (lat/lon)",
                 message=swap_warn,
                 severity="error",
                 category="metadata",
-                recommendation="Periksa urutan kolom X/Y atau definisi axis order pada sumber data.",
+                recommendation="Check the X/Y column order or the axis order definition in the source data.",
                 repair_risk="review",
-                pin_wkt=_pt_wkt((wgs84_bounds[0], wgs84_bounds[1])),
+                pin_wkt="",
                 layer_name=layer_name,
             ))
 
@@ -631,39 +931,21 @@ def audit_wkt_records(
     if any(m in desc_low for m in _LEGACY_INDONESIAN_DATUM_MARKERS):
         issues.append(_make_issue(
             code="CRS-DATUM_SHIFT_CHECK",
-            title="Datum lawas Indonesia terdeteksi (periksa pergeseran datum ke SRGI 2013)",
+            title="Legacy Indonesian datum detected (check the datum shift to SRGI 2013)",
             message=(
-                f"Definisi CRS '{crs_clean}' merujuk datum lawas ({crs_wkt_or_desc[:60] or crs_clean}). "
-                "Pastikan transformasi grid PROJ menuju SRGI 2013 (BIG) tidak memakai ballpark offset."
+                f"CRS definition '{crs_clean}' refers to a legacy datum ({crs_wkt_or_desc[:60] or crs_clean}). "
+                "Make sure the PROJ grid transformation to SRGI 2013 (BIG) does not use a ballpark offset."
             ),
             severity="warning",
             category="metadata",
-            recommendation="Verifikasi transformasi datum ke SRGI 2013 (EPSG:9468–9489 / UTM WGS84-SRGI) dan hindari geser offset manual.",
+            recommendation="Verify the datum transformation to SRGI 2013 (geographic EPSG:9470, UTM north EPSG:9476–9482, UTM south EPSG:9487–9494) and avoid manual offset shifts.",
             repair_risk="review",
-            pin_wkt="POINT (0 0)",
+            pin_wkt="",
             layer_name=layer_name,
         ))
 
-    if n_features == 0:
-        sc = score_geoqc_issues(issues, 0)
-        min_sc = float(p_cfg.get("minimum_score", 80.0))
-        has_err = any(it["severity"] in ("error", "critical") for it in issues)
-        return {
-            "layer": layer_name,
-            "preset": preset_key,
-            "engine": engine_lbl,
-            "feature_count": 0,
-            "quality_score": sc["overall_score"],
-            "minimum_score": min_sc,
-            "verdict": "FAIL" if (has_err or sc["overall_score"] < min_sc) else "PASS",
-            "category_scores": sc["category_scores"],
-            "issue_counts_by_code": {it["code"]: 1 for it in issues},
-            "total_issues": len(issues),
-            "issues": issues[:max_issues_returned],
-        }
-
     if use_qgs:
-        from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex
+        from qgis.core import QgsGeometry
 
     parsed_items: list[dict[str, Any]] = []
     geom_families: set[str] = set()
@@ -726,10 +1008,10 @@ def audit_wkt_records(
     min_area = float(p_cfg.get("minimum_area_m2") or 0.0)
     min_seg_len = float(p_cfg.get("minimum_segment_length_m") or 0.0)
 
-    norm_seen: dict[str, Any] = {}
+    norm_seen: dict[Any, Any] = {}
 
     for item in parsed_items:
-        if (item["idx"] & 255) == 0 and is_run_cancelled():
+        if _enough(item["idx"], issues):
             break
         fid = item["fid"]
         gtype = item["gtype"]
@@ -737,13 +1019,13 @@ def audit_wkt_records(
         if gtype in ("Empty", "InvalidWKT"):
             issues.append(_make_issue(
                 code="GEO-EMPTY_GEOMETRY",
-                title="Geometri kosong atau null",
-                message=f"Feature ID {fid} memiliki geometri kosong/null.",
+                title="Empty or null geometry",
+                message=f"Feature ID {fid} has an empty/null geometry.",
                 severity="error",
                 category="geometry",
-                recommendation="Hapus feature kosong atau lengkapi digitasi geometrinya.",
+                recommendation="Delete the empty feature or digitize its geometry.",
                 repair_risk="review",
-                pin_wkt="POINT (0 0)",
+                pin_wkt="",
                 layer_name=layer_name,
                 feature_id=fid,
             ))
@@ -752,26 +1034,28 @@ def audit_wkt_records(
         if allowed_gtypes and gtype not in allowed_gtypes:
             issues.append(_make_issue(
                 code="TOP-DISALLOWED_GEOMETRY_TYPE",
-                title="Tipe geometri tidak sesuai preset",
-                message=f"Feature ID {fid} bertipe {gtype}, sedangkan preset '{preset_key}' mengharapkan {list(allowed_gtypes)}.",
+                title="Geometry type does not match the preset",
+                message=f"Feature ID {fid} is {gtype}, but preset '{preset_key}' expects {list(allowed_gtypes)}.",
                 severity="error",
                 category="topology",
-                recommendation="Filter atau konversi tipe geometri agar seragam.",
+                recommendation="Filter or convert the geometry types so they are consistent.",
                 repair_risk="review",
-                pin_wkt="POINT (0 0)",
+                pin_wkt=_pt_wkt(_qgs_rep_xy(item["qgeom"])) if use_qgs else "",
                 layer_name=layer_name,
                 feature_id=fid,
             ))
 
-        if p_cfg.get("singlepart_only") and gtype.startswith("Multi"):
-            pin = _pt_wkt(_qgs_rep_xy(item["qgeom"])) if use_qgs else (_pt_wkt(item["seqs"][0][0]) if item.get("seqs") else "POINT (0 0)")
+        # every line from a Shapefile has a multipart type, also when it has only one part
+        parts = item["qgeom"].constGet().partCount() if use_qgs else len(item.get("seqs") or [])
+        if p_cfg.get("singlepart_only") and gtype.startswith("Multi") and parts > 1:
+            pin = _pt_wkt(_qgs_rep_xy(item["qgeom"]) if use_qgs else item["seqs"][0][0])
             issues.append(_make_issue(
                 code="TOP-MULTIPART_GEOMETRY",
-                title="Geometri multipart pada jaringan singlepart",
-                message=f"Feature ID {fid} bertipe {gtype}; jaringan jalan sebaiknya singlepart per segmen ruas.",
+                title="Multipart geometry in a singlepart network",
+                message=f"Feature ID {fid} is {gtype}; a road network should be singlepart, one feature per segment.",
                 severity=str(p_cfg.get("singlepart_severity") or "warning"),
                 category="network" if "Line" in gtype else "topology",
-                recommendation="Jalankan Multipart to Singleparts agar topologi ruas jalan terhubung bersih.",
+                recommendation="Run Multipart to Singleparts so the road topology connects cleanly.",
                 repair_risk="safe",
                 pin_wkt=pin,
                 layer_name=layer_name,
@@ -780,31 +1064,31 @@ def audit_wkt_records(
 
         if use_qgs:
             qg = item["qgeom"]
-            rep_xy = _qgs_rep_xy(qg)
-            default_pin = _pt_wkt(rep_xy)
-            rings_to_scan, is_poly_f, is_line_f = _qgs_extract_rings_and_lines(qg)
+            scale = metres.of(qg)
+            flat = metres.copy(qg, scale)  # the same shape, measured in metres
+            default_pin = _pt_wkt(_qgs_rep_xy(qg))
+            rings_to_scan, is_poly_f, is_line_f = _qgs_extract_rings_and_lines(flat)
 
             if p_cfg.get("check_spatial_duplicates", True):
                 bb = qg.boundingBox()
-                sig = f"{gtype}|{round(bb.xMinimum(), 2)}:{round(bb.yMinimum(), 2)}:{round(bb.xMaximum(), 2)}:{round(bb.yMaximum(), 2)}|{round(float(qg.area()), 2)}|{round(float(qg.length()), 2)}"
-                if sig in norm_seen:
-                    prev_fid, prev_qg = norm_seen[sig]
-                    if qg.equals(prev_qg):
-                        issues.append(_make_issue(
-                            code="TOP-SPATIAL_DUPLICATE",
-                            title="Geometri duplikat identik",
-                            message=f"Feature ID {fid} memiliki geometri identik dengan feature ID {prev_fid}.",
-                            severity="warning",
-                            category="topology",
-                            recommendation="Tinjau atribut kedua feature dan hapus duplikat geometri.",
-                            repair_risk="review",
-                            pin_wkt=default_pin,
-                            layer_name=layer_name,
-                            feature_id=fid,
-                            related_feature_id=prev_fid,
-                        ))
+                same_box = norm_seen.setdefault((gtype, bb.xMinimum(), bb.yMinimum(), bb.xMaximum(), bb.yMaximum()), [])
+                prev_fid = next((f for f, other in same_box if other.asWkb() == qg.asWkb()), None)
+                if prev_fid is not None:
+                    issues.append(_make_issue(
+                        code="TOP-SPATIAL_DUPLICATE",
+                        title="Identical duplicate geometry",
+                        message=f"Feature ID {fid} has the same geometry as feature ID {prev_fid}.",
+                        severity="warning",
+                        category="topology",
+                        recommendation="Review the attributes of both features and delete the duplicate.",
+                        repair_risk="review",
+                        pin_wkt=default_pin,
+                        layer_name=layer_name,
+                        feature_id=fid,
+                        related_feature_id=prev_fid,
+                    ))
                 else:
-                    norm_seen[sig] = (fid, qg)
+                    same_box.append((fid, qg))
 
             if not qg.isGeosValid():
                 errs = list(qg.validateGeometry() or []) if hasattr(qg, "validateGeometry") else []
@@ -817,11 +1101,11 @@ def audit_wkt_records(
                 if any(mk in low_r for mk in _RING_ERROR_MARKERS):
                     issues.append(_make_issue(
                         code="GEO-RING_ERROR",
-                        title="Kesalahan cincin poligon (ring error)",
+                        title="Polygon ring error",
                         message=f"Feature ID {fid}: {reason}.",
                         severity="error",
                         category="geometry",
-                        recommendation="Perbaiki struktur cincin dengan geoqc_repair_safely (mode='intrinsic').",
+                        recommendation="Repair the ring structure with geoqc_repair_safely (mode='intrinsic').",
                         repair_risk="review",
                         pin_wkt=err_pin,
                         layer_name=layer_name,
@@ -830,11 +1114,11 @@ def audit_wkt_records(
                 if "self-intersection" in low_r or "intersect" in low_r or not any(mk in low_r for mk in _RING_ERROR_MARKERS):
                     issues.append(_make_issue(
                         code="GEO-SELF_INTERSECTION",
-                        title="Geometri memotong diri sendiri (self-intersection)",
+                        title="Self-intersecting geometry",
                         message=f"Feature ID {fid}: {reason}.",
                         severity="error",
                         category="geometry",
-                        recommendation="Perbaiki self-intersection secara non-destruktif dengan geoqc_repair_safely.",
+                        recommendation="Repair the self-intersection non-destructively with geoqc_repair_safely.",
                         repair_risk="review",
                         pin_wkt=err_pin,
                         layer_name=layer_name,
@@ -843,11 +1127,11 @@ def audit_wkt_records(
             elif is_line_f and hasattr(qg, "isSimple") and not qg.isSimple():
                 issues.append(_make_issue(
                     code="GEO-SELF_INTERSECTION",
-                    title="Garis memotong diri sendiri (non-simple linework)",
-                    message=f"Feature ID {fid} memiliki ruas garis yang memotong dirinya sendiri.",
+                    title="Self-crossing line (non-simple linework)",
+                    message=f"Feature ID {fid} has a line that crosses itself.",
                     severity="error",
                     category="geometry",
-                    recommendation="Pecah simpul perpotongan (node) dengan geoqc_repair_safely (mode='roads').",
+                    recommendation="Split the line at the crossing (node it) with geoqc_repair_safely (mode='roads').",
                     repair_risk="review",
                     pin_wkt=default_pin,
                     layer_name=layer_name,
@@ -858,7 +1142,7 @@ def audit_wkt_records(
             near_pt_first: tuple[float, tuple[float, float]] | None = None
             spike_first: tuple[float, tuple[float, float]] | None = None
             for coords, is_closed in rings_to_scan:
-                ex_d, nr_d = _find_duplicate_or_close_vertices(coords, closed=is_closed, min_distance=min_vtx_dist)
+                ex_d, nr_d = _find_duplicate_or_close_vertices(coords, min_distance=min_vtx_dist, anywhere=gtype == "MultiPoint")
                 if ex_d and dup_pt_first is None:
                     dup_pt_first = ex_d[0]
                 if nr_d and near_pt_first is None:
@@ -868,29 +1152,39 @@ def audit_wkt_records(
                     if spks and spike_first is None:
                         spike_first = spks[0]
 
+            if (dup_pt_first is not None and gtype != "MultiPoint" and qg.constGet().is3D()
+                    and not QgsGeometry(qg).removeDuplicateNodes(useZValues=True)):
+                dup_pt_first = None  # a vertical edge: same position, other height
+
+            def pin_at(pt: tuple[float, float], scale: tuple[float, float] = scale) -> tuple[float, float]:
+                return pt[0] / scale[0], pt[1] / scale[1]
+
             if dup_pt_first is not None:
                 issues.append(_make_issue(
                     code="GEO-DUPLICATE_VERTEX",
-                    title="Titik simpul ganda (duplicate vertex)",
-                    message=f"Feature ID {fid} memiliki vertex berimpit/duplikat pada koordinat ({dup_pt_first[0]:.3f}, {dup_pt_first[1]:.3f}).",
+                    title="Duplicate vertex",
+                    message="Feature ID {} has coincident/duplicate vertices at ({:.10g}, {:.10g}).".format(fid, *pin_at(dup_pt_first)),
                     severity="warning",
                     category="geometry",
-                    recommendation="Bersihkan secara aman tanpa mengubah bentuk dengan geoqc_repair_safely (mode='safe').",
+                    recommendation=(
+                        "Delete the repeated points of this multipoint feature." if gtype == "MultiPoint" else
+                        "Clean up safely without changing the shape with geoqc_repair_safely (mode='safe')."
+                    ),
                     repair_risk="safe",
-                    pin_wkt=_pt_wkt(dup_pt_first),
+                    pin_wkt=_pt_wkt(pin_at(dup_pt_first)),
                     layer_name=layer_name,
                     feature_id=fid,
                 ))
             if near_pt_first is not None:
                 issues.append(_make_issue(
                     code="TOP-NEAR_DUPLICATE_VERTEX",
-                    title="Jarak antar-vertex terlalu rapat",
-                    message=f"Feature ID {fid} memiliki jarak antar-vertex {near_pt_first[0]:.4f} m (< {min_vtx_dist} m).",
+                    title="Vertices too close together",
+                    message=f"Feature ID {fid} has vertices {near_pt_first[0]:.4f} m apart (< {min_vtx_dist} m).",
                     severity=str(p_cfg.get("minimum_vertex_distance_severity") or "warning"),
                     category="topology",
-                    recommendation="Bersihkan vertex terlalu rapat dengan geoqc_repair_safely.",
+                    recommendation="Clean up the close vertices with geoqc_repair_safely.",
                     repair_risk="safe",
-                    pin_wkt=_pt_wkt(near_pt_first[1]),
+                    pin_wkt=_pt_wkt(pin_at(near_pt_first[1])),
                     layer_name=layer_name,
                     feature_id=fid,
                     metric_value=near_pt_first[0],
@@ -898,30 +1192,30 @@ def audit_wkt_records(
             if spike_first is not None:
                 issues.append(_make_issue(
                     code="TOP-SPIKE",
-                    title="Sudut lancip ekstrem (spike vertex)",
-                    message=f"Feature ID {fid} memiliki sudut vertex sangat lancip ({spike_first[0]:.2f}° < {spike_ang}°).",
+                    title="Extremely sharp angle (spike vertex)",
+                    message=f"Feature ID {fid} has a very sharp vertex angle ({spike_first[0]:.2f}° < {spike_ang}°).",
                     severity=str(p_cfg.get("spike_severity") or "warning"),
                     category="topology",
-                    recommendation="Tinjau vertex lancip hasil digitasi di sekitar titik temuan.",
+                    recommendation="Review the digitized spike near the reported point.",
                     repair_risk="review",
-                    pin_wkt=_pt_wkt(spike_first[1]),
+                    pin_wkt=_pt_wkt(pin_at(spike_first[1])),
                     layer_name=layer_name,
                     feature_id=fid,
                     metric_value=spike_first[0],
                 ))
 
             if is_poly_f:
-                tot_area = float(qg.area())
-                tot_perim = float(qg.length())
+                tot_area = float(flat.area())
+                tot_perim = float(flat.length())
                 thinness = ((4.0 * math.pi * tot_area) / (tot_perim * tot_perim)) if tot_perim > 1e-12 else 0.0
                 if min_area > 0.0 and tot_area < min_area:
                     issues.append(_make_issue(
                         code="TOP-MINIMUM_AREA",
-                        title="Luas poligon di bawah ambang minimum (tiny/sliver polygon)",
-                        message=f"Feature ID {fid} memiliki luas {tot_area:.3f} m² (< {min_area:.2f} m²).",
+                        title="Polygon area below the minimum threshold (tiny/sliver polygon)",
+                        message=f"Feature ID {fid} has an area of {tot_area:.3f} m² (< {min_area:.2f} m²).",
                         severity=str(p_cfg.get("minimum_area_severity") or "warning"),
                         category="topology",
-                        recommendation="Tinjau apakah poligon kecil merupakan artefak sliver hasil overlay.",
+                        recommendation="Check whether the small polygon is a sliver left by an overlay.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -931,11 +1225,11 @@ def audit_wkt_records(
                 elif tot_area > 0.0 and thinness < 0.005:
                     issues.append(_make_issue(
                         code="TOP-SLIVER",
-                        title="Poligon sliver sangat pipih",
-                        message=f"Feature ID {fid} sangat pipih (rasio Polsby-Popper {thinness:.5f}, luas {tot_area:.2f} m²).",
+                        title="Very thin sliver polygon",
+                        message=f"Feature ID {fid} is very thin (Polsby-Popper ratio {thinness:.5f}, area {tot_area:.2f} m²).",
                         severity="warning",
                         category="topology",
-                        recommendation="Periksa batas poligon pipih hasil clip/union yang tidak presisi.",
+                        recommendation="Check the boundary of the thin polygon; it may come from an imprecise clip/union.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -943,15 +1237,15 @@ def audit_wkt_records(
                         metric_value=thinness,
                     ))
             if min_seg_len > 0.0 and is_line_f:
-                tot_len = float(qg.length())
+                tot_len = float(flat.length())
                 if tot_len < min_seg_len:
                     issues.append(_make_issue(
                         code="ROAD-SHORT_SEGMENT",
-                        title="Segmen garis sangat pendek",
-                        message=f"Feature ID {fid} memiliki panjang {tot_len:.4f} m (< {min_seg_len} m).",
+                        title="Very short line segment",
+                        message=f"Feature ID {fid} has a length of {tot_len:.4f} m (< {min_seg_len} m).",
                         severity=str(p_cfg.get("minimum_segment_severity") or "warning"),
                         category="network",
-                        recommendation="Tinjau segmen mikro yang dapat mengganggu analisis routing jalan.",
+                        recommendation="Review the micro-segment; it can disrupt road routing analysis.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -968,11 +1262,11 @@ def audit_wkt_records(
                 if norm_key in norm_seen:
                     issues.append(_make_issue(
                         code="TOP-SPATIAL_DUPLICATE",
-                        title="Geometri duplikat identik",
-                        message=f"Feature ID {fid} identik dengan feature ID {norm_seen[norm_key]}.",
+                        title="Identical duplicate geometry",
+                        message=f"Feature ID {fid} is identical to feature ID {norm_seen[norm_key]}.",
                         severity="warning",
                         category="topology",
-                        recommendation="Hapus salah satu feature duplikat.",
+                        recommendation="Delete one of the duplicate features.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -983,15 +1277,15 @@ def audit_wkt_records(
                     norm_seen[norm_key] = fid
 
             for sq in seqs:
-                ex_d, nr_d = _find_duplicate_or_close_vertices(sq, closed=is_poly_f, min_distance=min_vtx_dist)
+                ex_d, nr_d = _find_duplicate_or_close_vertices(sq, min_distance=min_vtx_dist)
                 if ex_d:
                     issues.append(_make_issue(
                         code="GEO-DUPLICATE_VERTEX",
-                        title="Titik simpul ganda (duplicate vertex)",
-                        message=f"Feature ID {fid} memiliki duplicate vertex.",
+                        title="Duplicate vertex",
+                        message=f"Feature ID {fid} has duplicate vertices.",
                         severity="warning",
                         category="geometry",
-                        recommendation="Bersihkan dengan geoqc_repair_safely (mode='safe').",
+                        recommendation="Clean up with geoqc_repair_safely (mode='safe').",
                         repair_risk="safe",
                         pin_wkt=_pt_wkt(ex_d[0]),
                         layer_name=layer_name,
@@ -1000,11 +1294,11 @@ def audit_wkt_records(
                 if nr_d:
                     issues.append(_make_issue(
                         code="TOP-NEAR_DUPLICATE_VERTEX",
-                        title="Jarak antar-vertex terlalu rapat",
-                        message=f"Feature ID {fid} memiliki vertex sangat rapat ({nr_d[0][0]:.4f} m).",
+                        title="Vertices too close together",
+                        message=f"Feature ID {fid} has vertices very close together ({nr_d[0][0]:.4f} m).",
                         severity="warning",
                         category="topology",
-                        recommendation="Bersihkan vertex rapat dengan geoqc_repair_safely.",
+                        recommendation="Clean up the close vertices with geoqc_repair_safely.",
                         repair_risk="safe",
                         pin_wkt=_pt_wkt(nr_d[0][1]),
                         layer_name=layer_name,
@@ -1015,11 +1309,11 @@ def audit_wkt_records(
                     if spks:
                         issues.append(_make_issue(
                             code="TOP-SPIKE",
-                            title="Sudut lancip ekstrem (spike vertex)",
-                            message=f"Feature ID {fid} memiliki spike {spks[0][0]:.2f}°.",
+                            title="Extremely sharp angle (spike vertex)",
+                            message=f"Feature ID {fid} has a spike of {spks[0][0]:.2f}°.",
                             severity="warning",
                             category="topology",
-                            recommendation="Periksa vertex spike.",
+                            recommendation="Check the spike vertex.",
                             repair_risk="review",
                             pin_wkt=_pt_wkt(spks[0][1]),
                             layer_name=layer_name,
@@ -1031,11 +1325,11 @@ def audit_wkt_records(
                         if hit is not None:
                             issues.append(_make_issue(
                                 code="GEO-SELF_INTERSECTION",
-                                title="Geometri memotong diri sendiri (self-intersection)",
-                                message=f"Feature ID {fid} memiliki self-intersection.",
+                                title="Self-intersecting geometry",
+                                message=f"Feature ID {fid} has a self-intersection.",
                                 severity="error",
                                 category="geometry",
-                                recommendation="Perbaiki dengan geoqc_repair_safely.",
+                                recommendation="Repair it with geoqc_repair_safely.",
                                 repair_risk="review",
                                 pin_wkt=_pt_wkt(hit),
                                 layer_name=layer_name,
@@ -1047,11 +1341,11 @@ def audit_wkt_records(
                 if min_area > 0.0 and area_v < min_area:
                     issues.append(_make_issue(
                         code="TOP-MINIMUM_AREA",
-                        title="Luas poligon di bawah ambang minimum",
-                        message=f"Feature ID {fid} memiliki luas {area_v:.3f} m² (< {min_area:.2f} m²).",
+                        title="Polygon area below the minimum threshold",
+                        message=f"Feature ID {fid} has an area of {area_v:.3f} m² (< {min_area:.2f} m²).",
                         severity="warning",
                         category="topology",
-                        recommendation="Tinjau poligon kecil/sliver.",
+                        recommendation="Review the small/sliver polygon.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -1063,11 +1357,11 @@ def audit_wkt_records(
                 if ln_v < min_seg_len:
                     issues.append(_make_issue(
                         code="ROAD-SHORT_SEGMENT",
-                        title="Segmen garis sangat pendek",
-                        message=f"Feature ID {fid} memiliki panjang {ln_v:.4f} m (< {min_seg_len} m).",
+                        title="Very short line segment",
+                        message=f"Feature ID {fid} has a length of {ln_v:.4f} m (< {min_seg_len} m).",
                         severity="warning",
                         category="network",
-                        recommendation="Tinjau segmen pendek.",
+                        recommendation="Review the short segment.",
                         repair_risk="review",
                         pin_wkt=default_pin,
                         layer_name=layer_name,
@@ -1075,136 +1369,16 @@ def audit_wkt_records(
                         metric_value=ln_v,
                     ))
 
-    if use_qgs and not is_run_cancelled():
-        poly_entries = [it for it in parsed_items if "Polygon" in it["gtype"] and not it["qgeom"].isEmpty()]
-        if poly_entries and p_cfg.get("check_overlap"):
-            ov_tol = float(p_cfg.get("overlap_tolerance") or 0.01)
-            min_ov_area = max(1e-6, ov_tol * ov_tol)
-            valid_polys = [it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid() for it in poly_entries]
-            sp_idx = QgsSpatialIndex()
-            for idx_p, vp in enumerate(valid_polys):
-                bf = QgsFeature(idx_p)
-                bf.setGeometry(vp)
-                sp_idx.addFeature(bf)
-            for i, g_i in enumerate(valid_polys):
-                if (i & 127) == 0 and is_run_cancelled():
-                    break
-                for j_int in sp_idx.intersects(g_i.boundingBox()):
-                    if j_int <= i:
-                        continue
-                    g_j = valid_polys[j_int]
-                    try:
-                        if not g_i.intersects(g_j):
-                            continue
-                        inter = g_i.intersection(g_j)
-                    except Exception:
-                        logging.getLogger("q_copilot_mcp").debug("Overlap intersection skipped in %s", __name__)
-                        continue
-                    if inter is not None and not inter.isEmpty() and float(inter.area()) > min_ov_area:
-                        issues.append(_make_issue(
-                            code="TOP-NO_OVERLAP",
-                            title="Tumpang tindih antar-poligon (polygon overlap)",
-                            message=(
-                                f"Feature ID {poly_entries[i]['fid']} dan ID {poly_entries[j_int]['fid']} "
-                                f"overlap seluas {float(inter.area()):.3f} m²."
-                            ),
-                            severity="error",
-                            category="topology",
-                            recommendation="Tinjau batas sengketa atau rapikan coverage dengan geoqc_repair_safely (mode='coverage').",
-                            repair_risk="review",
-                            pin_wkt=_pt_wkt(_qgs_rep_xy(inter)),
-                            layer_name=layer_name,
-                            feature_id=poly_entries[i]["fid"],
-                            related_feature_id=poly_entries[j_int]["fid"],
-                            metric_value=float(inter.area()),
-                        ))
-
-        if 2 <= len(poly_entries) <= 8000 and p_cfg.get("check_gap") and not is_run_cancelled():
-            gap_tol = float(p_cfg.get("gap_tolerance") or 0.01)
-            min_gap_area = max(1e-6, gap_tol * gap_tol)
-            try:
-                valid_polys = [it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid() for it in poly_entries]
-                merged = QgsGeometry.unaryUnion(valid_polys)
-                if merged is not None and not merged.isEmpty():
-                    mp_list = merged.asMultiPolygon() if merged.isMultipart() else ([merged.asPolygon()] if merged.asPolygon() else [])
-                    for poly_rings in mp_list:
-                        for hole_ring in poly_rings[1:]:
-                            hole_g = QgsGeometry.fromPolygonXY([hole_ring])
-                            if hole_g is not None and not hole_g.isEmpty() and float(hole_g.area()) > min_gap_area:
-                                issues.append(_make_issue(
-                                    code="TOP-ENCLOSED_GAP",
-                                    title="Celah kosong tertutup antar-poligon (enclosed gap)",
-                                    message=f"Terdapat celah kosong tertutup seluas {float(hole_g.area()):.3f} m² di antara batas poligon.",
-                                    severity="error",
-                                    category="topology",
-                                    recommendation=(
-                                        "Celah besar bisa berupa wilayah yang tidak ikut dimuat (di luar area yang dipilih atau terfilter); "
-                                        "periksa dulu sebelum menutupnya. Jangan isi otomatis; perbaiki batas tetangganya secara manual."
-                                        if float(hole_g.area()) > 10000.0 else
-                                        "Tutup celah batas dengan Snapping atau geoqc_repair_safely (mode='coverage')."
-                                    ),
-                                    repair_risk="review",
-                                    pin_wkt=_pt_wkt(_qgs_rep_xy(hole_g)),
-                                    layer_name=layer_name,
-                                    metric_value=float(hole_g.area()),
-                                ))
-            except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Gap unaryUnion skipped in %s", __name__)
-
-        if p_cfg.get("check_must_not_intersect_ref") and reference_records is not None and poly_entries and not is_run_cancelled():
-            ref_geoms: list[tuple[Any, Any]] = []
-            ref_idx = QgsSpatialIndex()
-            for r_i, r_rec in enumerate(reference_records):
-                rqg = r_rec.get("qgeom")
-                if rqg is None:
-                    rw = str(r_rec.get("wkt") or "").strip()
-                    rqg = QgsGeometry.fromWkt(rw) if rw else None
-                if rqg is not None and not rqg.isEmpty():
-                    vg = rqg if rqg.isGeosValid() else rqg.makeValid()
-                    slot = len(ref_geoms)
-                    ref_geoms.append((r_rec.get("id", r_i + 1), vg))
-                    bf = QgsFeature(slot)
-                    bf.setGeometry(vg)
-                    ref_idx.addFeature(bf)
-            if ref_geoms:
-                ref_lbl = reference_layer_name or "kawasan_hutan"
-                for idx_it, it in enumerate(poly_entries):
-                    if (idx_it & 127) == 0 and is_run_cancelled():
-                        break
-                    cg = it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid()
-                    for j_int in ref_idx.intersects(cg.boundingBox()):
-                        rfid, rg = ref_geoms[j_int]
-                        try:
-                            if not cg.intersects(rg):
-                                continue
-                            inter = cg.intersection(rg)
-                        except Exception:
-                            logging.getLogger("q_copilot_mcp").debug("Cross-layer intersection skipped in %s", __name__)
-                            continue
-                        if inter is None or inter.isEmpty():
-                            continue
-                        ia = float(inter.area())
-                        if ia > 1e-6:
-                            msg = f"Feature '{layer_name}' ID {it['fid']} memasuki/overlap '{ref_lbl}' ID {rfid} seluas {ia:.3f} m²."
-                            sev = "error"
-                        else:
-                            msg = f"Feature '{layer_name}' ID {it['fid']} bersinggungan tepi (shared boundary {float(inter.length()):.2f} m) dengan '{ref_lbl}' ID {rfid} — perlu verifikasi batas."
-                            sev = "warning"
-                        issues.append(_make_issue(
-                            code="TOP-MUST_NOT_INTERSECT",
-                            title=f"Konflik spasial terhadap {ref_lbl}",
-                            message=msg,
-                            severity=sev,
-                            category="topology",
-                            recommendation=f"Revisi atau enclave batas '{layer_name}' agar bebas dari '{ref_lbl}'.",
-                            repair_risk="dangerous",
-                            pin_wkt=_pt_wkt(_qgs_rep_xy(inter)),
-                            layer_name=layer_name,
-                            feature_id=it["fid"],
-                            related_feature_id=rfid,
-                            metric_value=ia if ia > 1e-6 else float(inter.length()),
-                        ))
-    elif not use_qgs:
+    if use_qgs:
+        polygons = _valid_polygons(((it["fid"], it["qgeom"]) for it in parsed_items if "Polygon" in it["gtype"]), partial)
+        if p_cfg.get("check_overlap"):
+            _check_overlaps(polygons, p_cfg, metres, layer_name, issues, partial)
+        if p_cfg.get("check_gap"):
+            _check_gaps(polygons, p_cfg, metres, layer_name, issues, partial)
+        if p_cfg.get("check_must_not_intersect_ref") and reference_records is not None:
+            _check_reference(polygons, reference_records, reference_layer_name or "kawasan_hutan", reference_converted,
+                             p_cfg, metres, layer_name, issues, partial)
+    else:
         if p_cfg.get("check_overlap"):
             poly_fb = [it for it in parsed_items if "Polygon" in it["gtype"] and it.get("seqs")]
             boxes = []
@@ -1221,11 +1395,11 @@ def audit_wkt_records(
                     if ox > 0.01 and oy > 0.01:
                         issues.append(_make_issue(
                             code="TOP-NO_OVERLAP",
-                            title="Tumpang tindih antar-poligon (polygon overlap)",
-                            message=f"Feature ID {f1} dan ID {f2} mengalami overlap.",
+                            title="Polygon overlap",
+                            message=f"Feature ID {f1} and ID {f2} overlap.",
                             severity="error",
                             category="topology",
-                            recommendation="Rapikan batas overlap.",
+                            recommendation="Clean up the overlapping boundary.",
                             repair_risk="review",
                             pin_wkt=_pt_wkt(((max(x0, u0) + min(x1, u1)) * 0.5, (max(y0, v0) + min(y1, v1)) * 0.5)),
                             layer_name=layer_name,
@@ -1238,111 +1412,7 @@ def audit_wkt_records(
     ou_tol = float(p_cfg.get("overshoot_undershoot_tolerance_m") or 0.0)
     if (dng_tol > 0.0 or ou_tol > 0.0) and not is_run_cancelled():
         if use_qgs:
-            line_entries = [it for it in parsed_items if "Line" in it["gtype"] and not it["qgeom"].isEmpty()]
-            line_parts_flat: list[tuple[Any, Any]] = []
-            endpoints: list[tuple[Any, tuple[float, float], int]] = []
-            l_idx = QgsSpatialIndex()
-            for it in line_entries:
-                qg = it["qgeom"]
-                plines = qg.asMultiPolyline() if qg.isMultipart() else ([qg.asPolyline()] if qg.asPolyline() else [])
-                for pl in plines:
-                    if len(pl) >= 2:
-                        part_g = QgsGeometry.fromPolylineXY(pl)
-                        p_slot = len(line_parts_flat)
-                        line_parts_flat.append((it["fid"], part_g))
-                        bf = QgsFeature(p_slot)
-                        bf.setGeometry(part_g)
-                        l_idx.addFeature(bf)
-                        c0 = (float(pl[0].x()), float(pl[0].y()))
-                        c1 = (float(pl[-1].x()), float(pl[-1].y()))
-                        endpoints.append((it["fid"], c0, p_slot))
-                        endpoints.append((it["fid"], c1, p_slot))
-
-            if line_parts_flat:
-                connect_eps = max(0.01, min(dng_tol, 0.05) if dng_tol > 0 else 0.01)
-                max_search = max(dng_tol, ou_tol, connect_eps)
-                for e_i, (efid, pt_xy, own_slot) in enumerate(endpoints):
-                    if (e_i & 255) == 0 and is_run_cancelled():
-                        break
-                    pt_g = QgsGeometry.fromPointXY(QgsPointXY(pt_xy[0], pt_xy[1]))
-                    s_rect = QgsRectangle(pt_xy[0] - max_search, pt_xy[1] - max_search, pt_xy[0] + max_search, pt_xy[1] + max_search)
-                    connected = False
-                    nearest_dist = float("inf")
-                    nearest_fid: Any = None
-                    for ci in l_idx.intersects(s_rect):
-                        if ci == own_slot:
-                            continue
-                        cfid, clp = line_parts_flat[ci]
-                        d = float(pt_g.distance(clp))
-                        if d <= connect_eps:
-                            connected = True
-                            break
-                        if d < nearest_dist:
-                            nearest_dist = d
-                            nearest_fid = cfid
-                    if not connected:
-                        if ou_tol > 0.0 and nearest_dist <= ou_tol:
-                            issues.append(_make_issue(
-                                code="ROAD-UNDERSHOOT_OVERSHOOT",
-                                title="Ujung ruas jalan tidak tersambung sempurna (undershoot/overshoot)",
-                                message=f"Ujung ruas ID {efid} berjarak {nearest_dist:.3f} m dari ruas ID {nearest_fid} (<= {ou_tol} m) sehingga memutus konektivitas routing.",
-                                severity=str(p_cfg.get("overshoot_undershoot_severity") or "error"),
-                                category="network",
-                                recommendation="Snap dan node jaringan jalan dengan geoqc_repair_safely (mode='roads').",
-                                repair_risk="safe",
-                                pin_wkt=_pt_wkt(pt_xy),
-                                layer_name=layer_name,
-                                feature_id=efid,
-                                related_feature_id=nearest_fid,
-                                metric_value=nearest_dist,
-                            ))
-                        elif dng_tol > 0.0:
-                            issues.append(_make_issue(
-                                code="ROAD-DEAD_END",
-                                title="Ujung ruas jalan buntu/menggantung (dangle)",
-                                message=f"Ujung ruas jalan ID {efid} tidak terhubung ke ruas lain pada koordinat ({pt_xy[0]:.2f}, {pt_xy[1]:.2f}).",
-                                severity=str(p_cfg.get("dangle_severity") or "warning"),
-                                category="network",
-                                recommendation="Pastikan apakah ujung jalan memang jalan buntu (cul-de-sac) atau digitasi terputus.",
-                                repair_risk="review",
-                                pin_wkt=_pt_wkt(pt_xy),
-                                layer_name=layer_name,
-                                feature_id=efid,
-                            ))
-
-                if p_cfg.get("check_unnoded_intersections"):
-                    for i, (fid_i, lp_i) in enumerate(line_parts_flat):
-                        if (i & 127) == 0 and is_run_cancelled():
-                            break
-                        pl_i = lp_i.asPolyline()
-                        ep_i = {
-                            (round(float(pl_i[0].x()), 3), round(float(pl_i[0].y()), 3)),
-                            (round(float(pl_i[-1].x()), 3), round(float(pl_i[-1].y()), 3)),
-                        } if len(pl_i) >= 2 else set()
-                        for ji in l_idx.intersects(lp_i.boundingBox()):
-                            if ji <= i:
-                                continue
-                            fid_j, lp_j = line_parts_flat[ji]
-                            if not lp_i.crosses(lp_j):
-                                continue
-                            inter = lp_i.intersection(lp_j)
-                            if inter is None or inter.isEmpty():
-                                continue
-                            rx, ry = _qgs_rep_xy(inter)
-                            if (round(rx, 3), round(ry, 3)) not in ep_i:
-                                issues.append(_make_issue(
-                                    code="ROAD-UNNODED_INTERSECTION",
-                                    title="Perpotongan jalan belum memiliki node (unnoded crossing)",
-                                    message=f"Ruas ID {fid_i} dan ID {fid_j} berpotongan tanpa simpul konektivitas.",
-                                    severity="warning",
-                                    category="network",
-                                    recommendation="Bentuk simpul perpotongan (noding) dengan geoqc_repair_safely (mode='roads') kecuali berupa flyover/underpass.",
-                                    repair_risk="review",
-                                    pin_wkt=_pt_wkt((rx, ry)),
-                                    layer_name=layer_name,
-                                    feature_id=fid_i,
-                                    related_feature_id=fid_j,
-                                ))
+            _check_network(parsed_items, p_cfg, metres, layer_name, issues, partial)
         else:
             line_fb = [it for it in parsed_items if "Line" in it["gtype"] and it.get("seqs")]
             eps_fb: list[tuple[Any, tuple[float, float], int]] = []
@@ -1365,11 +1435,11 @@ def audit_wkt_records(
                     if ou_tol > 0.0 and min_d <= ou_tol:
                         issues.append(_make_issue(
                             code="ROAD-UNDERSHOOT_OVERSHOOT",
-                            title="Ujung ruas jalan undershoot/overshoot",
-                            message=f"Ujung ruas ID {fid_a} berjarak {min_d:.3f} m dari ID {near_f}.",
+                            title="Road end undershoot/overshoot",
+                            message=f"The end of segment ID {fid_a} is {min_d:.3f} m from ID {near_f}.",
                             severity="error",
                             category="network",
-                            recommendation="Snap ujung ruas jalan.",
+                            recommendation="Snap the road end.",
                             repair_risk="safe",
                             pin_wkt=_pt_wkt(pt_a),
                             layer_name=layer_name,
@@ -1380,16 +1450,20 @@ def audit_wkt_records(
                     elif dng_tol > 0.0:
                         issues.append(_make_issue(
                             code="ROAD-DEAD_END",
-                            title="Ujung ruas jalan buntu (dangle)",
-                            message=f"Ujung ruas ID {fid_a} menggantung.",
+                            title="Dead-end road (dangle)",
+                            message=f"The end of segment ID {fid_a} is dangling.",
                             severity="warning",
                             category="network",
-                            recommendation="Tinjau ujung jalan buntu.",
+                            recommendation="Review the dead end.",
                             repair_risk="review",
                             pin_wkt=_pt_wkt(pt_a),
                             layer_name=layer_name,
                             feature_id=fid_a,
                         ))
+
+    if len(issues) >= _MAX_ISSUES:
+        partial.append(f"The audit stopped after {_MAX_ISSUES:,} problems.")
+    issues.sort(key=lambda it: _SEVERITY_ORDER.get(it["severity"], 2))  # the worst ones first
 
     counts_by_code: dict[str, int] = {}
     counts_by_sev: dict[str, int] = {"critical": 0, "error": 0, "warning": 0, "info": 0}
@@ -1407,9 +1481,10 @@ def audit_wkt_records(
         if fail_on == "error"
         else (counts_by_sev["critical"] > 0)
     )
-    verdict = "FAIL" if (failed_sev or sc["overall_score"] < min_score) else "PASS"
+    # an error is an error, also when the rest was not checked; PASS needs a complete check
+    verdict = "FAIL" if (failed_sev or sc["overall_score"] < min_score) else "PARTIAL" if partial else "PASS"
 
-    return {
+    result = {
         "layer": layer_name,
         "preset": preset_key,
         "preset_label": p_cfg.get("label", "Auto Geometry & Topology QC"),
@@ -1423,25 +1498,220 @@ def audit_wkt_records(
         "issue_counts_by_code": counts_by_code,
         "category_scores": sc["category_scores"],
         "total_issues": len(issues),
-        "issues_truncated": len(issues) > max_issues_returned,
-        "issues": issues[:max_issues_returned],
+        "issues": issues,
     }
+    if partial:
+        result["partial_reasons"] = partial
+    if features_total is not None:
+        result["features_total"] = features_total
+    return result
 
 
-def _repair_guard_reason(orig: Any, cand: Any, max_shape_shift: float, max_relative_area_change: float) -> str:
-    """Why a repaired geometry must be rolled back for human review, or "" when it is within the safety limits."""
-    if cand.isEmpty() or not cand.isGeosValid():
-        return "Candidate repair produced invalid/empty geometry."
-    if "Polygon" in _qgs_geom_type_name(orig) and "Polygon" not in _qgs_geom_type_name(cand):
-        return "Candidate repair altered polygon into non-polygon."
-    shift = float(orig.hausdorffDistance(cand)) if not orig.isEmpty() else 0.0
-    if max_shape_shift > 0 and shift > max_shape_shift:
-        return f"Hausdorff shift {shift:.3f} m exceeds max_shape_shift ({max_shape_shift} m)."
-    a0 = float(orig.area())
-    rel_area = (abs(float(cand.area()) - a0) / a0) if a0 > 1e-9 else 0.0
-    if max_relative_area_change > 0 and rel_area > max_relative_area_change:
-        return f"Relative area delta {rel_area * 100:.2f}% exceeds limit ({max_relative_area_change * 100:.1f}%)."
-    return ""
+class _Repair:
+    """The state of one repair: the current geometry and status of every feature, and what a person must look at."""
+
+    def __init__(self, records: list[dict[str, Any]], metres: MetreScale, max_shape_shift: float, max_area_change: float) -> None:
+        self.records = records
+        self.metres = metres
+        self.max_shape_shift = max_shape_shift
+        self.max_area_change = max_area_change
+        self.originals: list[Any] = []  # None for a feature without geometry
+        self.shapes: list[Any] = []
+        self.statuses: list[str] = []
+        self.shifts: dict[int, float] = {}
+        self.pieces: dict[int, list[Any]] = {}  # roads that were split
+        self.crossings: list[tuple[tuple[float, float], list[int]]] = []
+        self.review: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
+
+    def fid(self, i: int) -> Any:
+        return self.records[i].get("id", i + 1)
+
+    def flag(self, i: int, reason: str, at: tuple[float, float] | None = None) -> None:
+        """Leaves the feature as it is for a person to decide."""
+        if at is None and self.originals[i] is not None:
+            at = _qgs_rep_xy(self.originals[i])
+        self.review.append({"feature_id": self.fid(i), "reason": reason, "pin_wkt": _pt_wkt(at)})
+        if self.statuses[i] == "unchanged":
+            self.statuses[i] = "flagged"
+
+    def take(self, i: int, shape: Any) -> str:
+        """Takes over a changed geometry, or says why it differs too much from the original."""
+        reason = self._too_different(i, shape)
+        if not reason:
+            self.shapes[i] = shape
+            self.statuses[i] = "repaired"
+        return reason
+
+    def accept(self, i: int, shape: Any, step: str) -> None:
+        reason = self.take(i, shape)
+        if reason:
+            self.flag(i, f"{step} rolled back for human review: {reason}")
+
+    def _too_different(self, i: int, shape: Any) -> str:
+        from qgis.core import QgsWkbTypes
+
+        old = self.originals[i]
+        if shape.isNull() or shape.isEmpty() or not shape.isGeosValid():
+            return "Candidate repair produced invalid/empty geometry."
+        if QgsWkbTypes.geometryType(old.wkbType()) != QgsWkbTypes.geometryType(shape.wkbType()):
+            return "Candidate repair changed the geometry type."
+        scale = self.metres.of(old)
+        shift = float(self.metres.copy(old, scale).hausdorffDistance(self.metres.copy(shape, scale)))
+        if shift > self.max_shape_shift + NOISE_WIDTH:
+            return f"Hausdorff shift {shift:.3f} m exceeds max_shape_shift ({self.max_shape_shift} m)."
+        area = float(old.area())
+        change = abs(float(shape.area()) - area) / area if area * scale[0] * scale[1] > 1e-9 else 0.0
+        if change > self.max_area_change + 1e-9:
+            return f"Relative area delta {change * 100:.2f}% exceeds limit ({self.max_area_change * 100:.1f}%)."
+        self.shifts[i] = shift
+        return ""
+
+    def polygons(self) -> list[int]:
+        return [i for i, s in enumerate(self.shapes) if s is not None and "Polygon" in _qgs_geom_type_name(s) and s.isGeosValid()]
+
+
+def _clean_feature(run: _Repair, i: int, rmode: str, vertex_tolerance: float, sliver_area: float) -> None:
+    """Duplicate vertices, invalid shapes and sliver parts of one feature."""
+    from qgis.core import QgsGeometry
+
+    original = shape = run.shapes[i]
+    scale = run.metres.of(shape)
+    cleaned = QgsGeometry(shape)
+    # vertices at another height are not duplicates: they form a vertical edge
+    if cleaned.removeDuplicateNodes(max(1e-9, vertex_tolerance) / max(scale), cleaned.constGet().is3D()) and not cleaned.isEmpty():
+        shape = cleaned
+    if rmode == "safe" and not shape.isGeosValid():
+        run.flag(i, "Ambiguous invalid geometry kept unchanged in safe mode.")
+        return
+    if rmode in ("intrinsic", "coverage"):
+        if not shape.isGeosValid():
+            shape = shape.makeValid()
+            if "Polygon" in _qgs_geom_type_name(original):
+                shape = polygons_in(shape)
+        if sliver_area > 0.0 and _qgs_geom_type_name(shape) == "MultiPolygon":
+            without_slivers = polygons_in(shape, scale, sliver_area)
+            if not without_slivers.isNull():
+                shape = without_slivers
+    if shape is not original:
+        run.accept(i, shape, "Geometry cleanup")
+
+
+def _remove_overlaps(run: _Repair) -> None:
+    """Cuts every polygon back to the edge of the polygons that come before it in the layer."""
+    from qgis.core import QgsSpatialIndex
+
+    polygons, index, failed = run.polygons(), QgsSpatialIndex(), 0
+    for i in polygons:
+        index.addFeature(i, run.shapes[i].boundingBox())
+    for step, i in enumerate(polygons):
+        if not step % 128 and is_run_cancelled():
+            return
+        shape = run.shapes[i]
+        scale = run.metres.of(shape)
+        for j in sorted(index.intersects(shape.boundingBox())):
+            if j >= i or not shape.intersects(run.shapes[j]):
+                continue
+            shared = shape.intersection(run.shapes[j])
+            failed += shared.isNull()
+            if solid_area(shared, scale) <= _MIN_OVERLAP_M2:
+                continue
+            rest = polygons_in(shape.difference(run.shapes[j]), scale, _MIN_OVERLAP_M2)
+            if rest.isNull():
+                run.flag(i, f"Completely covered by feature ID {run.fid(j)}: decide which of the two to keep.")
+                shape = run.shapes[i]
+                break
+            shape = rest
+        if shape is not run.shapes[i]:
+            run.accept(i, shape, "Overlap removal")
+    if failed:
+        run.warnings.append(f"Overlaps of {failed} pairs of polygons could not be checked.")
+
+
+def _add_gaps(run: _Repair, i: int, gaps: list[Any]) -> bool:
+    """Adds gaps to one polygon: all together, or one by one when together they change it too much."""
+    shape = run.shapes[i]
+    for gap in gaps:
+        shape = with_gap(shape, gap, run.metres.of(gap)) if shape is not None else None
+    reason = "It does not merge with the polygon next to it." if shape is None else run.take(i, shape)
+    if reason and len(gaps) > 1:
+        return all([_add_gaps(run, i, [gap]) for gap in gaps])
+    if reason:
+        area = solid_area(gaps[0], run.metres.of(gaps[0]))
+        run.flag(i, f"The gap of {area:.3f} m² was not filled, for human review: {reason}", _qgs_rep_xy(gaps[0]))
+    return not reason
+
+
+def _fill_gaps(run: _Repair, max_area: float) -> None:
+    """Adds every small enclosed gap to the neighbour with the longest shared boundary."""
+    from qgis.core import QgsGeometry, QgsSpatialIndex
+
+    polygons = run.polygons()
+    if max_area <= 0.0 or len(polygons) < 2:
+        return
+    if sum(run.shapes[i].constGet().nCoordinates() for i in polygons) > _MAX_GAP_VERTICES:
+        run.warnings.append(f"Gaps were not filled: that is only done up to {_MAX_GAP_VERTICES:,} vertices.")
+        return
+    for _ in range(2):  # filling one gap can enclose another one
+        merged = QgsGeometry.unaryUnion([run.shapes[i] for i in polygons])
+        if merged.isNull():
+            run.warnings.append("Gaps were not filled: the polygons could not be merged.")
+            return
+        index = QgsSpatialIndex()
+        for i in polygons:
+            index.addFeature(i, run.shapes[i].boundingBox())
+        gaps: dict[int, list[Any]] = {}
+        for step, hole in enumerate(holes_in(merged)):
+            if not step % 128 and is_run_cancelled():
+                return
+            scale = run.metres.of(hole)
+            if _MIN_OVERLAP_M2 < solid_area(hole, scale) <= max_area:
+                edge = hole.buffer(NODE_SIZE / max(scale), 1)  # wide enough for corners that are a rounding error off
+                _, neighbour = max((run.shapes[i].intersection(edge).area(), -i) for i in index.intersects(edge.boundingBox()))
+                gaps.setdefault(-neighbour, []).append(hole)
+        everything = True
+        for step, (i, holes) in enumerate(gaps.items()):
+            if not step % 128 and is_run_cancelled():
+                return
+            everything &= _add_gaps(run, i, holes)
+        if not gaps or not everything:  # what was refused once would be reported again
+            return
+
+
+def _connect_roads(run: _Repair, tolerance: float) -> None:
+    """Joins loose road ends and splits roads at their junctions."""
+    from qgis.core import QgsGeometry
+
+    network = RoadNetwork(run.metres)
+    curved = 0
+    for i, shape in enumerate(run.shapes):
+        if shape is None or "Line" not in _qgs_geom_type_name(shape):
+            continue
+        if shape.constGet().hasCurvedSegments():
+            curved += 1
+            run.flag(i, "This road has curved segments, so it was not connected or split.")
+        else:
+            network.add(i, shape)
+    for i, xy, distance in network.connect(tolerance, run.max_shape_shift):
+        run.flag(i, f"This road end is {distance:.2f} m from another road, further than max_shape_shift ({run.max_shape_shift} m) allows to move it.", xy)
+    for i, (lines, pieces) in network.result().items():
+        run.shifts[i] = max(network.changed[i], run.shifts.get(i, 0.0))
+        if len(pieces) > lines:
+            run.pieces[i] = pieces
+            run.statuses[i] = "split"
+        else:
+            run.shapes[i] = pieces[0] if lines == 1 else QgsGeometry.collectGeometry(pieces)
+            run.statuses[i] = "repaired"
+    run.crossings = network.crossings()
+    if run.crossings:
+        run.warnings.append(
+            f"{len(run.crossings)} crossings are now connected junctions. A road that passes over or under another one "
+            "(flyover, underpass) must not be connected there: check them in the review layer."
+        )
+    if curved:
+        run.warnings.append(f"{curved} roads with curved segments were left unchanged; convert them to straight segments first.")
+    if network.failed:
+        run.warnings.append(f"The crossings of {network.failed} pairs of roads could not be computed.")
 
 
 def repair_wkt_records_safely(
@@ -1454,16 +1724,17 @@ def repair_wkt_records_safely(
     max_shape_shift: float = 5.0,
     max_relative_area_change: float = 0.05,
     road_snap_tolerance: float = 1.0,
+    metres: MetreScale | None = None,
 ) -> dict[str, Any]:
     """
     Non-destructively repairs feature records using QGIS's native C++ `QgsGeometry` GEOS engine
     (100% OGC Simple Feature Access `ISO 19125-1` fidelity, zero external `shapely` ABI collision),
     with a pure-Python WKT fallback for headless verification.
+
+    Geometries stay in the CRS of the layer; `metres` converts its units for the limits. A split road gives several
+    output records; `piece` numbers them from 0.
     """
     rmode = str(mode or "safe").strip().lower()
-    if rmode not in ("safe", "intrinsic", "coverage", "roads"):
-        rmode = "safe"
-
     use_qgs = _has_native_qgs_geos()
     out_records: list[dict[str, Any]] = []
     review_flags: list[dict[str, Any]] = []
@@ -1471,11 +1742,6 @@ def repair_wkt_records_safely(
     unchanged_cnt = 0
     v_before_tot = 0
     v_after_tot = 0
-    a_before_tot = 0.0
-    a_after_tot = 0.0
-    l_before_tot = 0.0
-    l_after_tot = 0.0
-    max_shift_seen = 0.0
 
     if not use_qgs:
         for idx, rec in enumerate(records):
@@ -1485,7 +1751,7 @@ def repair_wkt_records_safely(
             if not seqs:
                 unchanged_cnt += 1
                 out_records.append({**rec, "repair_status": "flagged"})
-                review_flags.append({"feature_id": fid, "reason": "Empty geometry requires human review.", "pin_wkt": "POINT (0 0)"})
+                review_flags.append({"feature_id": fid, "reason": "Empty geometry requires human review.", "pin_wkt": ""})
                 continue
             vb = sum(len(s) for s in seqs)
             v_before_tot += vb
@@ -1560,249 +1826,66 @@ def repair_wkt_records_safely(
             },
         }
 
-    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex
+    from qgis.core import QgsGeometry
 
-    originals: list[Any] = []
-    candidates: list[Any] = []
-    statuses: list[str] = []
-
-    for idx, rec in enumerate(records):
-        if (idx & 255) == 0 and is_run_cancelled():
+    run = _Repair(records, metres or MetreScale(), max_shape_shift, max_relative_area_change)
+    for i, rec in enumerate(records):
+        if not i % 256 and is_run_cancelled():
             break
-        fid = rec.get("id", idx + 1)
-        qg = rec.get("qgeom")
-        if qg is None:
-            wkt = str(rec.get("wkt") or "").strip()
-            qg = QgsGeometry.fromWkt(wkt) if wkt else None
-        if qg is None or qg.isNull() or qg.isEmpty():
-            originals.append(None)
-            candidates.append(None)
-            statuses.append("flagged")
-            review_flags.append({
-                "feature_id": fid,
-                "reason": "Empty/null geometry skipped for human review.",
-                "pin_wkt": "POINT (0 0)",
-            })
-            continue
-
-        orig_copy = QgsGeometry(qg)
-        originals.append(orig_copy)
-        vb = _qgs_vertex_count(orig_copy)
-        v_before_tot += vb
-        a_before_tot += float(orig_copy.area())
-        l_before_tot += float(orig_copy.length())
-
-        cur = QgsGeometry(orig_copy)
-        changed = False
-        eps = max(1e-9, float(duplicate_vertex_tolerance))
-        if hasattr(cur, "removeDuplicateNodes") and cur.removeDuplicateNodes(eps, False):
-            if not cur.isEmpty():
-                changed = True
-            else:
-                cur = QgsGeometry(orig_copy)
-
-        if rmode == "safe":
-            if not cur.isGeosValid():
-                review_flags.append({
-                    "feature_id": fid,
-                    "reason": "Ambiguous invalid geometry kept unchanged in safe mode.",
-                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_copy)),
-                })
-                candidates.append(QgsGeometry(orig_copy))
-                statuses.append("flagged")
-                continue
-        elif rmode in ("intrinsic", "coverage"):
-            orig_is_poly = "Polygon" in _qgs_geom_type_name(orig_copy)
-            if not cur.isGeosValid():
-                fixed = cur.makeValid()
-                if orig_is_poly and "Polygon" not in _qgs_geom_type_name(fixed) and hasattr(fixed, "asGeometryCollection"):
-                    poly_parts = [p for p in fixed.asGeometryCollection() if "Polygon" in _qgs_geom_type_name(p) and not p.isEmpty()]
-                    if poly_parts:
-                        fixed = QgsGeometry.unaryUnion(poly_parts)
-                cur = fixed
-                changed = True
-
-            if sliver_area_threshold > 0.0 and _qgs_geom_type_name(cur) == "MultiPolygon":
-                mp = cur.asMultiPolygon()
-                kept = [p for p in mp if float(QgsGeometry.fromPolygonXY(p).area()) >= sliver_area_threshold]
-                if kept and len(kept) < len(mp):
-                    cur = QgsGeometry.fromPolygonXY(kept[0]) if len(kept) == 1 else QgsGeometry.fromMultiPolygonXY(kept)
-                    changed = True
-
-            bad_reason = _repair_guard_reason(orig_copy, cur, max_shape_shift, max_relative_area_change)
-            if bad_reason:
-                review_flags.append({
-                    "feature_id": fid,
-                    "reason": f"Rolled back to original for human review: {bad_reason}",
-                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_copy)),
-                })
-                candidates.append(QgsGeometry(orig_copy))
-                statuses.append("flagged")
-                continue
-
-        candidates.append(cur)
-        statuses.append("repaired" if changed else "unchanged")
-
-    # Per-feature results (already within the safety limits): the rollback target if a later step goes too far.
-    stage_one = [QgsGeometry(c) if c is not None else None for c in candidates]
-    stage_one_status = list(statuses)
-
+        shape = rec.get("qgeom")
+        if shape is None:
+            shape = QgsGeometry.fromWkt(str(rec.get("wkt") or ""))
+        empty = shape.isNull() or shape.isEmpty()
+        run.originals.append(None if empty else shape)
+        run.shapes.append(None if empty else shape)
+        run.statuses.append("unchanged")
+        if empty:
+            run.flag(i, "Empty/null geometry skipped for human review.")
+        else:
+            _clean_feature(run, i, rmode, duplicate_vertex_tolerance, sliver_area_threshold)
     if rmode == "coverage" and not is_run_cancelled():
-        cov_idx = QgsSpatialIndex()
-        poly_slots: list[int] = []
-        for idx, cg in enumerate(candidates):
-            if cg is not None and "Polygon" in _qgs_geom_type_name(cg) and not cg.isEmpty():
-                poly_slots.append(idx)
-                bf = QgsFeature(idx)
-                bf.setGeometry(cg)
-                cov_idx.addFeature(bf)
-        for pos_i, idx in enumerate(poly_slots):
-            if (pos_i & 127) == 0 and is_run_cancelled():
-                break
-            cg = candidates[idx]
-            for prev_idx in cov_idx.intersects(cg.boundingBox()):
-                if prev_idx >= idx:
-                    continue
-                pg = candidates[prev_idx]
-                if pg is None or not cg.intersects(pg):
-                    continue
-                try:
-                    ov = cg.intersection(pg)
-                    if ov is not None and not ov.isEmpty() and float(ov.area()) > 1e-7:
-                        diff = cg.difference(pg)
-                        if diff is not None and not diff.isEmpty() and "Polygon" in _qgs_geom_type_name(diff):
-                            cg = diff
-                            candidates[idx] = cg
-                            statuses[idx] = "repaired"
-                except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Coverage difference skipped in %s", __name__)
+        _remove_overlaps(run)
+        _fill_gaps(run, gap_area_threshold)
+    elif rmode == "roads" and not is_run_cancelled():
+        _connect_roads(run, road_snap_tolerance)
 
-        if gap_area_threshold > 0.0 and 2 <= len(poly_slots) <= 5000 and not is_run_cancelled():
-            try:
-                merged = QgsGeometry.unaryUnion([candidates[i] for i in poly_slots if candidates[i] is not None])
-                if merged is not None and not merged.isEmpty():
-                    mp_list = merged.asMultiPolygon() if merged.isMultipart() else ([merged.asPolygon()] if merged.asPolygon() else [])
-                    for poly_rings in mp_list:
-                        for hole_ring in poly_rings[1:]:
-                            hole = QgsGeometry.fromPolygonXY([hole_ring])
-                            if 1e-7 < float(hole.area()) <= gap_area_threshold:
-                                best_i = None
-                                best_len = 0.0
-                                for pi in cov_idx.intersects(hole.boundingBox()):
-                                    inter_b = candidates[pi].intersection(hole)
-                                    sh_len = float(inter_b.length()) if (inter_b is not None and not inter_b.isEmpty()) else 0.0
-                                    if sh_len > best_len:
-                                        best_len = sh_len
-                                        best_i = pi
-                                if best_i is not None:
-                                    candidates[best_i] = candidates[best_i].combine(hole)
-                                    statuses[best_i] = "repaired"
-            except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Coverage gap fill skipped in %s", __name__)
-
-    if rmode == "roads" and not is_run_cancelled():
-        snap_tol = max(0.01, float(road_snap_tolerance))
-        line_idxs = [i for i, cg in enumerate(candidates) if cg is not None and "Line" in _qgs_geom_type_name(cg)]
-        if line_idxs:
-            r_idx = QgsSpatialIndex()
-            for li in line_idxs:
-                bf = QgsFeature(li)
-                bf.setGeometry(candidates[li])
-                r_idx.addFeature(bf)
-            for pos_l, i in enumerate(line_idxs):
-                if (pos_l & 127) == 0 and is_run_cancelled():
-                    break
-                orig_l = candidates[i]
-                plines = orig_l.asMultiPolyline() if orig_l.isMultipart() else ([orig_l.asPolyline()] if orig_l.asPolyline() else [])
-                snapped_plines = []
-                did_snap = False
-                for pl in plines:
-                    pts = [QgsPointXY(p.x(), p.y()) for p in pl]
-                    if len(pts) >= 2:
-                        for ep_pos in (0, -1):
-                            ep_pt = pts[ep_pos]
-                            ep_g = QgsGeometry.fromPointXY(ep_pt)
-                            s_rect = QgsRectangle(ep_pt.x() - snap_tol, ep_pt.y() - snap_tol, ep_pt.x() + snap_tol, ep_pt.y() + snap_tol)
-                            best_d = snap_tol + 1.0
-                            best_pt = None
-                            for cj in r_idx.intersects(s_rect):
-                                if cj == i:
-                                    continue
-                                og = candidates[cj]
-                                d = float(ep_g.distance(og))
-                                if 1e-7 < d <= snap_tol and d < best_d:
-                                    np_g = og.nearestPoint(ep_g)
-                                    if np_g is not None and not np_g.isEmpty():
-                                        best_d = d
-                                        best_pt = np_g.asPoint()
-                            if best_pt is not None:
-                                pts[ep_pos] = QgsPointXY(best_pt.x(), best_pt.y())
-                                did_snap = True
-                    snapped_plines.append(pts)
-                if did_snap:
-                    new_g = (
-                        QgsGeometry.fromPolylineXY(snapped_plines[0])
-                        if len(snapped_plines) == 1
-                        else QgsGeometry.fromMultiPolylineXY(snapped_plines)
-                    )
-                    if new_g is not None and not new_g.isEmpty():
-                        candidates[i] = new_g
-                        statuses[i] = "repaired"
-
-    for idx, rec in enumerate(records[: len(originals)]):
-        orig_g = originals[idx]
-        cand_g = candidates[idx]
-        st = statuses[idx]
-        if cand_g is None or orig_g is None:
-            out_records.append({**rec, "repair_status": st})
-            continue
-        if st == "repaired" and rmode in ("coverage", "roads"):
-            # The same safety limits as the per-feature step, applied to the final result, because
-            # overlap removal, gap filling and road snapping change features after that step.
-            bad_reason = _repair_guard_reason(orig_g, cand_g, max_shape_shift, max_relative_area_change)
-            if bad_reason:
-                step = "overlap/gap" if rmode == "coverage" else "road snapping"
-                review_flags.append({
-                    "feature_id": rec.get("id", idx + 1),
-                    "reason": f"{step} change rolled back for human review: {bad_reason}",
-                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_g)),
-                })
-                # keep the per-feature cleanup (duplicate vertices, make-valid) that already passed the limits
-                cand_g = QgsGeometry(stage_one[idx]) if stage_one[idx] is not None else QgsGeometry(orig_g)
-                st = "flagged" if stage_one_status[idx] != "repaired" else "repaired"
-        va = _qgs_vertex_count(cand_g)
-        v_after_tot += va
-        a_after_tot += float(cand_g.area())
-        l_after_tot += float(cand_g.length())
-        sh = float(orig_g.hausdorffDistance(cand_g)) if (not orig_g.isEmpty() and not cand_g.isEmpty()) else 0.0
-        if sh > max_shift_seen:
-            max_shift_seen = sh
-        if st == "repaired":
-            repaired_cnt += 1
-        elif st == "unchanged":
-            unchanged_cnt += 1
-        entry_out: dict[str, Any] = {**rec, "qgeom": cand_g, "repair_status": st}
-        if "wkt" in rec and rec.get("wkt"):
-            entry_out["wkt"] = cand_g.asWkt()
-        out_records.append(entry_out)
+    before, after = [0, 0.0, 0.0], [0, 0.0, 0.0]  # vertices, area, length
+    for i, rec in enumerate(records[: len(run.shapes)]):
+        results = run.pieces.get(i, [run.shapes[i]])
+        for sums, shapes in ((before, [run.originals[i]]), (after, results)):
+            for shape in shapes:
+                if shape is not None:
+                    flat = run.metres.copy(shape, run.metres.of(shape))
+                    sums[0] += _qgs_vertex_count(shape)
+                    sums[1] += float(flat.area())
+                    sums[2] += float(flat.length())
+        for piece, shape in enumerate(results):
+            entry = {**rec, "repair_status": run.statuses[i], "piece": piece}
+            if shape is not None:
+                entry["qgeom"] = shape
+                if rec.get("wkt"):
+                    entry["wkt"] = shape.asWkt()
+            out_records.append(entry)
 
     return {
         "mode": rmode,
         "output_records": out_records,
-        "repaired_features": repaired_cnt,
-        "unchanged_features": unchanged_cnt,
-        "flagged_for_human_review": len(review_flags),
-        "review_items": review_flags[:120],
+        "repaired_features": sum(st in ("repaired", "split") for st in run.statuses),
+        "unchanged_features": run.statuses.count("unchanged"),
+        "flagged_for_human_review": len(run.review),
+        "review_items": run.review,
+        "crossings": [(xy, [run.fid(i) for i in features]) for xy, features in run.crossings],
+        "warnings": run.warnings,
         "metrics": {
-            "vertices_before": v_before_tot,
-            "vertices_after": v_after_tot,
-            "vertex_delta": v_after_tot - v_before_tot,
-            "area_before_m2": round(a_before_tot, 4),
-            "area_after_m2": round(a_after_tot, 4),
-            "area_delta_m2": round(a_after_tot - a_before_tot, 4),
-            "length_before_m": round(l_before_tot, 3),
-            "length_after_m": round(l_after_tot, 3),
-            "max_hausdorff_shift_m": round(max_shift_seen, 5),
+            "vertices_before": before[0],
+            "vertices_after": after[0],
+            "vertex_delta": after[0] - before[0],
+            "area_before_m2": round(before[1], 4),
+            "area_after_m2": round(after[1], 4),
+            "area_delta_m2": round(after[1] - before[1], 4),
+            "length_before_m": round(before[2], 3),
+            "length_after_m": round(after[2], 3),
+            "max_hausdorff_shift_m": round(max(run.shifts.values(), default=0.0), 5),
         },
     }
 
@@ -1817,10 +1900,10 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
 
     for res in audit_results:
         verdict = str(res.get("verdict") or "PASS")
-        badge_bg = "#dcfce7" if verdict == "PASS" else "#fee2e2"
-        badge_fg = "#166534" if verdict == "PASS" else "#991b1b"
+        badge_bg, badge_fg = {"PASS": ("#dcfce7", "#166534"), "PARTIAL": ("#fef3c7", "#92400e")}.get(verdict, ("#fee2e2", "#991b1b"))
         rows_html: list[str] = []
-        for it in (res.get("issues") or [])[:80]:
+        shown = (res.get("issues") or [])[:_REPORT_ROWS]
+        for it in shown:
             rows_html.append(
                 "<tr>"
                 f"<td><code>{html.escape(str(it.get('code') or ''))}</code></td>"
@@ -1831,19 +1914,26 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
                 "</tr>"
             )
         issue_table = (
-            "<table><thead><tr><th>Kode</th><th>Severity</th><th>Feature ID</th><th>Temuan</th><th>Rekomendasi</th></tr></thead>"
+            "<table><thead><tr><th>Code</th><th>Severity</th><th>Feature ID</th><th>Finding</th><th>Recommendation</th></tr></thead>"
             f"<tbody>{''.join(rows_html)}</tbody></table>"
             if rows_html
-            else "<p class='clean'>Tidak ada temuan anomali geometri atau topologi.</p>"
+            else "<p class='meta'>No issues in the part that was checked.</p>" if verdict == "PARTIAL"
+            else "<p class='clean'>No geometry or topology issues found.</p>"
         )
+        total = int(res.get("total_issues") or 0)
+        if total > len(shown) > 0:
+            issue_table += f"<p class='meta'>This table shows {len(shown)} of {total} issues, the most serious ones first.</p>"
+        if res.get("partial_reasons"):
+            skipped = "".join(f"<li>{html.escape(str(r))}</li>" for r in res["partial_reasons"])
+            issue_table = f"<div class='partial'><b>Not everything was checked:</b><ul>{skipped}</ul></div>{issue_table}"
         cards_html.append(
             "<section class='card'>"
             "<div class='hdr'>"
             f"<h2>{html.escape(str(res.get('layer') or 'Dataset'))}</h2>"
-            f"<span class='badge' style='background:{badge_bg};color:{badge_fg};'>{html.escape(verdict)} · Skor {res.get('quality_score', 100.0)}/100</span>"
+            f"<span class='badge' style='background:{badge_bg};color:{badge_fg};'>{html.escape(verdict)} · Score {res.get('quality_score', 100.0)}/100</span>"
             "</div>"
             f"<p class='meta'>Preset: <b>{html.escape(str(res.get('preset') or 'auto'))}</b> · CRS: <code>{html.escape(str(res.get('crs') or 'UNKNOWN'))}</code> · "
-            f"Feature: <b>{res.get('feature_count', 0)}</b> · Total Temuan: <b>{res.get('total_issues', 0)}</b></p>"
+            f"Features checked: <b>{res.get('feature_count', 0)}</b> · Total Issues: <b>{res.get('total_issues', 0)}</b></p>"
             f"{issue_table}"
             "</section>"
         )
@@ -1852,15 +1942,19 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
     if crs_summary:
         crs_block = (
             "<section class='card'>"
-            "<h2>Ringkasan Konsistensi CRS & Datum Folder</h2>"
-            f"<p class='meta'>Dataset dipindai: <b>{crs_summary.get('datasets_scanned', 0)}</b> · "
-            f"CRS unik: <code>{html.escape(', '.join(crs_summary.get('distinct_crs') or ['(none)']))}</code> · "
-            f"Konsisten: <b>{'Ya' if crs_summary.get('crs_consistent') else 'Tidak (Mixed CRS)'}</b></p>"
-            "</section>"
+            "<h2>Folder CRS & Datum Consistency Summary</h2>"
+            f"<p class='meta'>Datasets scanned: <b>{crs_summary.get('datasets_scanned', 0)}</b> · "
+            f"Distinct CRS: <code>{html.escape(', '.join(crs_summary.get('distinct_crs') or ['(none)']))}</code> · "
+            f"Consistent: <b>{'Yes' if crs_summary.get('crs_consistent') else 'No (Mixed CRS)'}</b></p>"
+            + (f"<div class='partial'>{crs_summary['datasets_not_scanned']} more datasets in this folder were not scanned.</div>"
+               if crs_summary.get("datasets_not_scanned") else "")
+            + (f"<div class='partial'>Files that could not be read: {html.escape(', '.join(crs_summary['unreadable_files']))}</div>"
+               if crs_summary.get("unreadable_files") else "")
+            + "</section>"
         )
 
     return (
-        "<!DOCTYPE html><html lang='id'><head><meta charset='utf-8'/>"
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
         f"<title>{html.escape(title)}</title>"
         "<style>"
         "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a;margin:24px;line-height:1.5;}"
@@ -1875,9 +1969,11 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
         "th{background:#f1f5f9;font-weight:600;}"
         "code{background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:12px;}"
         ".clean{color:#15803d;font-weight:500;font-size:13px;margin:4px 0;}"
+        ".partial{background:#fffbeb;border-left:3px solid #f59e0b;padding:6px 12px;font-size:13px;margin:6px 0 12px 0;}"
+        ".partial ul{margin:4px 0;padding-left:18px;}"
         "</style></head><body>"
         f"<h1>{html.escape(title)}</h1>"
-        f"<div class='sub'>Q-Copilot MCP × GeoQC Spatial Quality Audit · Dibuat {html.escape(ts)}</div>"
+        f"<div class='sub'>Q-Copilot MCP × {_REPORT_MARK} · Generated {html.escape(ts)}</div>"
         f"{crs_block}{''.join(cards_html)}"
         "</body></html>"
     )
@@ -1887,106 +1983,149 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
 # PyQGIS Layer Extractors, Pinpointing Issue Layer Builder & Tool Handlers
 # ---------------------------------------------------------------------------
 
-def _extract_planar_records_from_qgis_layer(
-    lyr: Any,
+def _stop_if_cancelled() -> None:
+    if is_run_cancelled():
+        raise ExportError("Stopped by the user. Nothing was changed.", "CANCELLED")
+
+
+def _vector_layer(ref: Any, what: str) -> Any:
+    layer = resolve_qgis_layer(str(ref or ""))
+    if layer is None or not is_vector_layer(layer):
+        raise ExportError(f"{what} '{ref or ''}' not found in the active QGIS project.", "LAYER_NOT_FOUND")
+    if not layer.isSpatial():
+        raise ExportError(f"Layer '{layer.name()}' is a table without geometry.", "NO_GEOMETRY")
+    return layer
+
+
+def _read_features(
+    layer: Any,
+    limit: int,
     *,
-    target_metric_crs: Any = None,
-    max_features: int = 20000,
-    include_attrs: bool = False,
-) -> tuple[list[dict[str, Any]], Any, Any]:
-    """Extracts native C++ `QgsGeometry` records directly (ZERO 100k WKT-string spike, 100% OGC SFA precision)."""
-    from qgis.core import QgsCoordinateReferenceSystem, QgsFeatureRequest, QgsGeometry, QgsProject
+    attributes: bool = False,
+    crs: Any = None,
+    extent: Any = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Up to `limit` features as records, and whether the layer has more. `extent` is in `crs`."""
+    from qgis.core import QgsFeatureRequest, QgsGeometry, QgsProject
 
-    proj = QgsProject.instance()
-    src_crs = lyr.crs()
-    work_crs = target_metric_crs
-    if work_crs is None:
-        if src_crs.isValid() and src_crs.isGeographic():
-            wb = layer_wgs84_bounds(lyr)
-            rec_epsg = recommend_projected_crs(*wb)["recommended_epsg"] if wb else "EPSG:3857"
-            cand = QgsCoordinateReferenceSystem(rec_epsg)
-            work_crs = cand if cand.isValid() else src_crs
-        else:
-            work_crs = src_crs
-
-    xf_fwd = make_coord_transform(src_crs, work_crs, proj) if (src_crs.isValid() and work_crs.isValid() and src_crs != work_crs) else None
-    xf_back = make_coord_transform(work_crs, src_crs, proj) if xf_fwd is not None else None
-
-    req = QgsFeatureRequest()
-    if not include_attrs and hasattr(req, "setSubsetOfAttributes"):
-        req.setSubsetOfAttributes([])
-    if hasattr(req, "setLimit") and max_features > 0:
-        req.setLimit(int(max_features))
-
-    recs: list[dict[str, Any]] = []
-    for idx, feat in enumerate(lyr.getFeatures(req)):
-        if idx >= max_features or ((idx & 255) == 0 and is_run_cancelled()):
-            break
-        g = feat.geometry()
-        attrs_list = list(feat.attributes()) if include_attrs else []
-        if g is None or g.isNull() or g.isEmpty():
-            recs.append({"id": feat.id(), "qgeom": QgsGeometry(), "wkt": "", "attrs": attrs_list})
-            continue
-        g_copy = QgsGeometry(g)
-        if xf_fwd is not None:
-            try:
-                g_copy.transform(xf_fwd)
-            except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Forward transform fallback in %s", __name__)
-        recs.append({"id": feat.id(), "qgeom": g_copy, "wkt": "", "attrs": attrs_list})
-    return recs, work_crs, xf_back
+    request = QgsFeatureRequest()
+    request.setLimit(limit + 1)
+    if not attributes:
+        request.setSubsetOfAttributes([])
+    if crs is not None:
+        request.setDestinationCrs(crs, QgsProject.instance().transformContext())
+    if extent is not None:
+        request.setFilterRect(extent)
+    records: list[dict[str, Any]] = []
+    for feature in layer.getFeatures(request):
+        if len(records) == limit:
+            return records, True
+        if not len(records) % 256:
+            _stop_if_cancelled()
+        records.append({
+            "id": feature.id(),
+            "qgeom": QgsGeometry(feature.geometry()),
+            "attrs": list(feature.attributes()) if attributes else [],
+        })
+    return records, False
 
 
-def _create_qc_issues_pin_layer(
-    layer_title: str,
-    issues: list[dict[str, Any]],
-    layer_crs: Any,
-    xf_back: Any = None,
-) -> dict[str, Any] | None:
+def _crs_label(crs: Any) -> str:
+    """Code of a CRS; a custom CRS has none, but is not unknown."""
+    return (crs.authid() or crs.description() or "custom CRS") if crs.isValid() else "UNKNOWN"
+
+
+def _audit_qgis_layer(layer: Any, limit: int, preset: str, name: str, reference: Any = None) -> dict[str, Any]:
+    """Audits up to `limit` features of a layer, and says what was left out."""
+    records, more = _read_features(layer, limit)
+    partial, total = [], None
+    if more:
+        total = int(layer.featureCount())
+        total = total if total > len(records) else None
+        partial.append(f"Only the first {len(records)} of {total if total is not None else 'more'} features were checked (`max_features`).")
+    crs = layer.crs()
+    ref_records, converted = None, False
+    if reference is not None:
+        if crs.isValid() != reference.crs().isValid():
+            missing = reference if crs.isValid() else layer
+            raise ExportError(f"Layer '{missing.name()}' has no CRS, so the two layers cannot be compared.", "INVALID_CRS",
+                              "Set the CRS of the layer first.")
+        converted = crs != reference.crs()
+        ref_records, more = _read_features(reference, limit, crs=crs if converted else None, extent=layer.extent())
+        if more:
+            partial.append(f"Only the first {len(ref_records)} features of '{reference.name()}' in this area were compared (`max_features`).")
+        lost = sum(not r["qgeom"].isNull() and not r["qgeom"].boundingBox().isFinite() for r in ref_records)
+        if lost:
+            partial.append(f"{lost} features of '{reference.name()}' could not be converted to the CRS of the layer.")
+            ref_records = [r for r in ref_records if r["qgeom"].isNull() or r["qgeom"].boundingBox().isFinite()]
+    audit = audit_wkt_records(
+        records,
+        layer_name=name,
+        crs_authid=_crs_label(crs),
+        is_geographic_degrees=bool(crs.isValid() and crs.isGeographic()),
+        crs_wkt_or_desc=crs.description() if crs.isValid() else "",
+        wgs84_bounds=layer_wgs84_bounds(layer),
+        preset=preset,
+        reference_records=ref_records,
+        reference_layer_name=reference.name() if reference is not None else "",
+        reference_converted=converted,
+        metres=MetreScale.of_layer(layer),
+        features_total=total,
+        partial_reasons=partial,
+    )
+    _stop_if_cancelled()
+    return audit
+
+
+def _report_file(args: dict[str, Any], settings: SettingsStore) -> str:
+    """Full path of the HTML report, or "". Checked first, because an audit can take minutes."""
+    raw = str(args.get("report_html_path") or "").strip()
+    if not raw:
+        return ""
+    path, _, err = resolve_in_connected_folders(
+        raw if raw.lower().endswith(".html") else raw + ".html", require_write=True, settings=settings)
+    if err:
+        raise ExportError(err, "FOLDER_PERMISSION_DENIED")
+    if os.path.lexists(path):
+        own = False
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                own = _REPORT_MARK in fh.read(20000)
+        if not own:
+            raise ExportError(f"{os.path.basename(path)} already exists and is not a GeoQC report. It was left unchanged.",
+                              "FILE_EXISTS", "Use another file name for the report.")
+    return path
+
+
+def _save_report(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _create_qc_issues_pin_layer(layer_title: str, issues: list[dict[str, Any]], layer_crs: Any) -> dict[str, Any] | None:
     """Creates a styled Point vector layer `QC_Issues_<layer>` pinpointing every GeoQC defect at the top of the Layer Panel."""
     from qgis.core import (
         QgsCategorizedSymbolRenderer,
         QgsFeature,
+        QgsFields,
         QgsGeometry,
         QgsMarkerSymbol,
+        QgsMemoryProviderUtils,
+        QgsPoint,
         QgsProject,
         QgsRendererCategory,
-        QgsVectorLayer,
     )
 
-    pinned = [it for it in issues if str(it.get("pin_wkt") or "").startswith("POINT")]
-    if not pinned:
-        return None
-
-    auth = layer_crs.authid() if (layer_crs is not None and layer_crs.isValid()) else "EPSG:4326"
-    vl = QgsVectorLayer(f"Point?crs={auth}", layer_title, "memory")
-    if not vl.isValid():
-        return None
-
-    pr = vl.dataProvider()
-    pr.addAttributes([
-        qgs_field("code", "string", 40),
-        qgs_field("severity", "string", 16),
-        qgs_field("category", "string", 20),
-        qgs_field("repair_risk", "string", 18),
-        qgs_field("feature_id", "string", 32),
-        qgs_field("related_id", "string", 32),
-        qgs_field("message", "string", 254),
-        qgs_field("recommend", "string", 254),
-    ])
-    vl.updateFields()
-
+    flds = QgsFields()
+    for name, length in (("code", 40), ("severity", 16), ("category", 20), ("repair_risk", 18),
+                         ("feature_id", 32), ("related_id", 32), ("message", 254), ("recommend", 254)):
+        flds.append(qgs_field(name, "string", length))
     feats: list[Any] = []
-    flds = vl.fields()
-    for it in pinned:
-        g = QgsGeometry.fromWkt(str(it["pin_wkt"]))
-        if g is None or g.isEmpty():
+    for it in issues:
+        g = QgsGeometry.fromWkt(str(it.get("pin_wkt") or ""))
+        if g.isNull() or g.isEmpty():
             continue
-        if xf_back is not None and str(it.get("category")) != "metadata":
-            try:
-                g.transform(xf_back)
-            except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 1900)
         f = QgsFeature(flds)
         f.setGeometry(g)
         f.setAttributes([
@@ -2000,10 +2139,11 @@ def _create_qc_issues_pin_layer(
             str(it.get("recommendation") or "")[:250],
         ])
         feats.append(f)
-
     if not feats:
         return None
-    pr.addFeatures(feats)
+    vl = QgsMemoryProviderUtils.createMemoryLayer(layer_title, flds, QgsPoint(0, 0).wkbType(), layer_crs)
+    vl.setCrs(layer_crs)  # also when it is invalid: QGIS would fill in a default
+    vl.dataProvider().addFeatures(feats)
     vl.updateExtents()
 
     cats = []
@@ -2027,215 +2167,220 @@ def _create_qc_issues_pin_layer(
     return {"issue_layer": vl.name(), "issue_layer_id": vl.id(), "pinned_features": int(vl.featureCount())}
 
 
+@export_tool
 def _handle_geoqc_audit_layer(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    lyr = resolve_qgis_layer(str(args.get("layer") or ""))
-    if lyr is None or not is_vector_layer(lyr):
-        return tool_error("Vector layer not found in active QGIS project.", code="LAYER_NOT_FOUND")
-
+    lyr = _vector_layer(args.get("layer"), "Vector layer")
     preset_key = normalize_preset_name(str(args.get("preset") or "auto"))
     if preset_key != "auto" and preset_key not in GEOQC_INDONESIAN_PRESETS:
         return tool_error(
             f"Unknown GeoQC preset '{preset_key}'. Valid presets: ['auto', {', '.join(GEOQC_INDONESIAN_PRESETS)}].",
             code="INVALID_PRESET",
         )
-
-    ref_recs = None
     ref_name = str(args.get("reference_layer") or "").strip()
-    max_feat = max(100, min(50000, int(args.get("max_features") or 20000)))
+    if preset_key == "konsesi-kawasan-hutan" and not ref_name:
+        return tool_error(
+            "Preset 'konsesi-kawasan-hutan' (concessions vs forest areas) requires the `reference_layer` parameter (the forest area layer).",
+            code="MISSING_REFERENCE_LAYER",
+        )
+    ref_lyr = _vector_layer(ref_name, "Reference vector layer") if ref_name else None
+    limit = args.get("max_features", _AUDIT_FEATURES)
+    in_reply = args.get("max_issues_returned", 120)
+    report = _report_file(args, settings)
 
-    recs, work_crs, xf_back = _extract_planar_records_from_qgis_layer(lyr, max_features=max_feat)
-
-    if preset_key == "konsesi-kawasan-hutan" or ref_name:
-        if not ref_name:
-            return tool_error(
-                "Preset 'konsesi-kawasan-hutan' membutuhkan parameter `reference_layer` (layer kawasan hutan).",
-                code="MISSING_REFERENCE_LAYER",
-            )
-        ref_lyr = resolve_qgis_layer(ref_name)
-        if ref_lyr is None or not is_vector_layer(ref_lyr):
-            return tool_error(f"Reference vector layer '{ref_name}' not found in QGIS project.", code="LAYER_NOT_FOUND")
-        ref_recs, _, _ = _extract_planar_records_from_qgis_layer(ref_lyr, target_metric_crs=work_crs, max_features=max_feat)
-        ref_name = ref_lyr.name()
-
-    src_crs = lyr.crs()
-    wb = layer_wgs84_bounds(lyr)
-    audit = audit_wkt_records(
-        recs,
-        layer_name=lyr.name(),
-        crs_authid=src_crs.authid() if src_crs.isValid() else "UNKNOWN",
-        is_geographic_degrees=bool(src_crs.isValid() and src_crs.isGeographic()),
-        crs_wkt_or_desc=src_crs.description() if src_crs.isValid() else "",
-        wgs84_bounds=wb,
-        preset=preset_key,
-        reference_records=ref_recs,
-        reference_layer_name=ref_name,
-        max_issues_returned=max(10, min(500, int(args.get("max_issues_returned") or 120))),
-    )
-
-    if bool(args.get("create_issue_layer", False)) and audit.get("issues"):
+    audit = _audit_qgis_layer(lyr, limit, preset_key, lyr.name(), ref_lyr)
+    issues = audit["issues"]
+    if arg_flag(args, "create_issue_layer"):
         pin_title = str(args.get("issue_layer_name") or f"QC_Issues_{lyr.name()}").strip()
-        pin_info = _create_qc_issues_pin_layer(pin_title, audit["issues"], src_crs, xf_back=xf_back)
-        if pin_info:
-            audit.update(pin_info)
-
-    raw_html = str(args.get("report_html_path") or "").strip()
-    if raw_html:
-        if not raw_html.lower().endswith(".html"):
-            raw_html += ".html"
-        res_p, _, err = resolve_in_connected_folders(raw_html, require_write=True, settings=settings)
-        if err:
-            return tool_error(err, code="FOLDER_PERMISSION_DENIED")
-        os.makedirs(os.path.dirname(res_p), exist_ok=True)
-        with open(res_p, "w", encoding="utf-8") as fh:
-            fh.write(render_geoqc_html_report(f"Laporan GeoQC — {lyr.name()}", [audit]))
-        audit["report_html_path"] = res_p
-
+        audit.update(_create_qc_issues_pin_layer(pin_title, issues, lyr.crs()) or {})
+    if report:
+        _save_report(report, render_geoqc_html_report(f"GeoQC Report — {lyr.name()}", [audit]))
+        audit["report_html_path"] = report
+    audit["issues_truncated"] = len(issues) > in_reply
+    audit["issues"] = issues[:in_reply]
     return audit
 
 
-def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    from qgis.core import (
-        QgsFeature,
-        QgsGeometry,
-        QgsProject,
-        QgsVectorFileWriter,
-        QgsVectorLayer,
-        QgsWkbTypes,
-    )
+_REPAIR_LIMITS = {
+    "duplicate_vertex_tolerance": 0.0,
+    "sliver_area_threshold": 1.0,
+    "gap_area_threshold": 10.0,
+    "max_shape_shift": 5.0,
+    "max_relative_area_change": 0.05,
+    "road_snap_tolerance": 1.0,
+}
 
-    lyr = resolve_qgis_layer(str(args.get("layer") or ""))
-    if lyr is None or not is_vector_layer(lyr):
-        return tool_error("Source vector layer not found in active QGIS project.", code="LAYER_NOT_FOUND")
+
+def _result_layer(name: str, source: Any, records: list[dict[str, Any]]) -> Any:
+    """Scratch layer with the repaired features: fields and CRS of the source, plus `geoqc_status`."""
+    from qgis.core import QgsFeature, QgsFields, QgsMemoryProviderUtils, QgsWkbTypes
+
+    fields, text = QgsFields(source.fields()), qgs_field("geoqc_status", "string", 20)
+    status = fields.lookupField(text.name())  # a repaired layer that is repaired again already has it
+    if status < 0 or fields.at(status).type() != text.type():
+        if status >= 0:
+            text.setName(text.name() + "_2")
+        status = fields.count()
+        fields.append(text)
+    shapes = [r["qgeom"] for r in records if not r["qgeom"].isNull() and not r["qgeom"].isEmpty()]
+    wkb = source.wkbType()
+    if any(QgsWkbTypes.isMultiType(s.wkbType()) for s in shapes):
+        wkb = QgsWkbTypes.multiType(wkb)
+    layer = QgsMemoryProviderUtils.createMemoryLayer(name, fields, wkb, source.crs())
+    layer.setCrs(source.crs())  # also when it is invalid: QGIS would fill in a default
+    if not layer.isValid() or layer.fields().count() != fields.count():
+        raise ExportError(f"QGIS could not create a result layer for '{source.name()}' ({QgsWkbTypes.displayString(wkb)}).")
+
+    fid = fields.lookupField("fid")  # a GeoPackage needs a different number for every piece of a split road
+    numbers = [r["attrs"][fid] for r in records] if fid >= 0 else []
+    highest = int(max((n for n in numbers if isinstance(n, (int, float))), default=0))
+    features = []
+    for r in records:
+        attrs = list(r["attrs"])
+        attrs[status:status + 1] = [str(r["repair_status"])]
+        if r["piece"] and fid >= 0 and fields.at(fid).isNumeric():
+            highest += 1
+            attrs[fid] = highest
+        feature = QgsFeature(layer.fields())
+        feature.setAttributes(attrs)
+        shape = r["qgeom"]
+        if not shape.isNull() and not shape.isEmpty():
+            same_type = shape.coerceToType(wkb) if shape.wkbType() != wkb else []
+            feature.setGeometry(same_type[0] if len(same_type) == 1 else shape)
+        features.append(feature)
+    added, _ = layer.dataProvider().addFeatures(features)
+    if not added or layer.featureCount() != len(records):
+        raise ExportError(f"The repaired features could not be stored: {layer.dataProvider().lastError() or 'unknown error'}.")
+    layer.updateExtents()
+    return layer
+
+
+@export_tool
+def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
+    from qgis.core import QgsProject, QgsVectorLayer, QgsWkbTypes
+
+    # everything that can be refused is checked before the work starts
+    lyr = _vector_layer(args.get("layer"), "Source vector layer")
+    mode = args.get("mode", "safe")
+    needed = {"coverage": "Polygon", "roads": "Line"}.get(mode)
+    if needed and QgsWkbTypes.geometryDisplayString(lyr.geometryType()) != needed:
+        raise ExportError(f"Mode '{mode}' needs a {needed.lower()} layer; '{lyr.name()}' is not one.", "INVALID_MODE")
+    limits = {name: float(args.get(name, default)) for name, default in _REPAIR_LIMITS.items()}
+    out_name = str(args.get("output_name") or f"{lyr.name()}_geoqc_clean").strip()
+    path, table, overwrite = "", "", arg_flag(args, "overwrite")
+    raw_path = str(args.get("output_path") or "").strip()
+    if raw_path:
+        ext = file_extension(raw_path)
+        if ext not in ("", ".gpkg"):
+            raise ExportError(f"The result can only be saved as a GeoPackage (.gpkg), not as '{ext}'.", "UNSUPPORTED_FORMAT",
+                              "Use export_layer afterwards for other file types.")
+        path, _, err = resolve_in_connected_folders(raw_path if ext else raw_path + ".gpkg", require_write=True, settings=settings)
+        if err:
+            raise ExportError(err, "FOLDER_PERMISSION_DENIED")
+        table = sanitize_windows_filename(out_name, fallback="geoqc_clean").replace(" ", "_").lower()
+        plan_tables([(lyr, table)], path, overwrite)
+    records, more = _read_features(lyr, _MAX_REPAIR_FEATURES, attributes=True)
+    if more:
+        raise ExportError(f"Layer '{lyr.name()}' has more than {_MAX_REPAIR_FEATURES:,} features. Nothing was repaired.", "TOO_MANY_FEATURES",
+                          "Filter the layer, for example by district, and repair it in parts.")
+
+    metres = MetreScale.of_layer(lyr)
+    rep = repair_wkt_records_safely(records, mode=mode, metres=metres, **limits)
+    _stop_if_cancelled()
+    warnings = list(rep["warnings"])
+    if not lyr.crs().isValid():
+        warnings.insert(0, f"Layer '{lyr.name()}' has no CRS; its coordinates were read as {'degrees' if metres.degrees else 'metres'}.")
 
     proj = QgsProject.instance()
-    src_crs = lyr.crs()
-    recs, work_crs, xf_back = _extract_planar_records_from_qgis_layer(lyr, max_features=30000, include_attrs=True)
+    result = _result_layer(out_name, lyr, rep["output_records"])
+    if path:
+        table = export_tables([(result, table)], path, overwrite=overwrite)[0]["table"]
+        loaded = [x for x in layers_on_paths([path]) if layer_file(x)[1].lower() == table.lower() and not x.subsetString()]
+        result = loaded[0] if loaded else QgsVectorLayer(f"{path}|layername={table}", out_name, "ogr")
+        if not result.isValid():
+            raise ExportError(f"The result was saved as table '{table}' in {path}, but QGIS cannot open it.")
+    if proj.mapLayer(result.id()) is None:
+        add_layer_cartographic(proj, result)
 
-    rep = repair_wkt_records_safely(
-        recs,
-        mode=str(args.get("mode") or "safe"),
-        duplicate_vertex_tolerance=float(args.get("duplicate_vertex_tolerance") or 0.0),
-        sliver_area_threshold=float(args.get("sliver_area_threshold") or 1.0),
-        gap_area_threshold=float(args.get("gap_area_threshold") or 10.0),
-        max_shape_shift=float(args.get("max_shape_shift") or 5.0),
-        max_relative_area_change=float(args.get("max_relative_area_change") or 0.05),
-        road_snap_tolerance=float(args.get("road_snap_tolerance") or 1.0),
-    )
-
-    wkb_str = QgsWkbTypes.displayString(lyr.wkbType()) or QgsWkbTypes.geometryDisplayString(lyr.geometryType()) or "Polygon"
-    auth = src_crs.authid() if src_crs.isValid() else "EPSG:4326"
-    out_name = str(args.get("output_name") or f"{lyr.name()}_geoqc_clean").strip()
-    mem_vl = QgsVectorLayer(f"{wkb_str}?crs={auth}", out_name, "memory")
-    if not mem_vl.isValid():
-        g_disp = QgsWkbTypes.geometryDisplayString(lyr.geometryType()) or "Polygon"
-        mem_vl = QgsVectorLayer(f"{g_disp}?crs={auth}", out_name, "memory")
-
-    from qgis.core import QgsField
-
-    pr = mem_vl.dataProvider()
-    src_qfields = lyr.fields()
-    src_fields = [QgsField(src_qfields.at(i)) for i in range(src_qfields.count())]
-    pr.addAttributes(src_fields + [qgs_field("geoqc_status", "string", 20)])
-    mem_vl.updateFields()
-
-    new_feats: list[Any] = []
-    out_flds = mem_vl.fields()
-    for r_item in rep["output_records"]:
-        f = QgsFeature(out_flds)
-        qg_cand = r_item.get("qgeom")
-        wkt_s = str(r_item.get("wkt") or "").strip()
-        g_out = QgsGeometry(qg_cand) if qg_cand is not None else (QgsGeometry.fromWkt(wkt_s) if wkt_s else None)
-        if g_out is not None and not g_out.isEmpty():
-            if xf_back is not None:
-                try:
-                    g_out.transform(xf_back)
-                except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Inverse transform fallback in %s", __name__)
-            f.setGeometry(g_out)
-        f.setAttributes(list(r_item.get("attrs") or []) + [str(r_item.get("repair_status") or "unchanged")])
-        new_feats.append(f)
-
-    if new_feats:
-        pr.addFeatures(new_feats)
-    mem_vl.updateExtents()
-
-    saved_gpkg = ""
-    raw_out_p = str(args.get("output_path") or "").strip()
-    final_canvas_lyr = mem_vl
-    if raw_out_p:
-        if not raw_out_p.lower().endswith(".gpkg"):
-            raw_out_p += ".gpkg"
-        res_p, _, err = resolve_in_connected_folders(raw_out_p, require_write=True, settings=settings)
-        if err:
-            return tool_error(err, code="FOLDER_PERMISSION_DENIED")
-        os.makedirs(os.path.dirname(res_p), exist_ok=True)
-        tbl = sanitize_windows_filename(out_name, fallback="geoqc_clean").replace(" ", "_").lower()
-        detached = detach_locked_canvas_layers([res_p])
-        try:
-            opts = QgsVectorFileWriter.SaveVectorOptions()
-            opts.driverName = "GPKG"
-            opts.layerName = tbl
-            opts.fileEncoding = "UTF-8"
-            opts.actionOnExistingFile = (
-                QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
-                if os.path.exists(res_p)
-                else QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
-            )
-            rc, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(mem_vl, res_p, proj.transformContext(), opts)
-            if rc != QgsVectorFileWriter.WriterError.NoError:
-                return tool_error(f"Failed writing repaired GeoPackage '{res_p}': {msg}")
-            saved_gpkg = res_p
-        finally:
-            release_qgis_handle()
-            reattach_canvas_layers(detached)
-        disk_vl = QgsVectorLayer(f"{res_p}|layername={tbl}", out_name, "ogr")
-        if disk_vl.isValid():
-            final_canvas_lyr = disk_vl
-
-    add_layer_cartographic(proj, final_canvas_lyr)
-
-    review_pin_info = None
-    if bool(args.get("create_review_layer", True)) and rep["review_items"]:
-        rev_issues = [
+    review_layer = None
+    if arg_flag(args, "create_review_layer", True):
+        pins = [
             {
                 "code": "QC-HUMAN_REVIEW",
                 "severity": "warning",
                 "category": "geometry",
                 "repair_risk": "review",
-                "feature_id": rv.get("feature_id"),
-                "related_feature_id": "",
-                "message": rv.get("reason", ""),
-                "recommendation": "Tinjau manual di map canvas — sengaja tidak diubah otomatis demi keamanan bentuk.",
-                "pin_wkt": rv.get("pin_wkt", "POINT (0 0)"),
+                "feature_id": rv["feature_id"],
+                "message": rv["reason"],
+                "recommendation": "Review manually on the map canvas — intentionally left unchanged to keep the shape safe.",
+                "pin_wkt": rv["pin_wkt"],
             }
             for rv in rep["review_items"]
+        ] + [
+            {
+                "code": "ROAD-CROSSING_SPLIT",
+                "severity": "info",
+                "category": "network",
+                "repair_risk": "review",
+                "feature_id": ", ".join(str(f) for f in fids),
+                "message": f"The roads with feature ID {', '.join(str(f) for f in fids)} are now connected here.",
+                "recommendation": "If one road passes over the other (flyover, underpass), merge its pieces again.",
+                "pin_wkt": _pt_wkt(xy),
+            }
+            for xy, fids in rep["crossings"]
         ]
-        review_pin_info = _create_qc_issues_pin_layer(f"QC_Review_{lyr.name()}", rev_issues, src_crs, xf_back=xf_back)
+        review_layer = _create_qc_issues_pin_layer(f"QC_Review_{lyr.name()}", pins, lyr.crs())
 
     out_payload: dict[str, Any] = {
         "status": "ok",
         "source_layer_untouched": lyr.name(),
-        "output_layer": final_canvas_lyr.name(),
-        "output_layer_id": final_canvas_lyr.id(),
-        "crs": auth,
-        "mode": rep["mode"],
-        "output_features": int(final_canvas_lyr.featureCount()),
+        "output_layer": result.name(),
+        "output_layer_id": result.id(),
+        "crs": _crs_label(result.crs()),
+        "mode": mode,
+        "output_features": int(result.featureCount()),
         "repaired_features": rep["repaired_features"],
         "unchanged_features": rep["unchanged_features"],
         "flagged_for_human_review": rep["flagged_for_human_review"],
         "metrics": rep["metrics"],
     }
+    if mode == "roads":
+        out_payload["crossings_split"] = len(rep["crossings"])
     if rep["review_items"]:
         out_payload["review_items"] = [
-            {"feature_id": rv.get("feature_id"), "reason": rv.get("reason", "")} for rv in rep["review_items"][:20]
+            {"feature_id": rv["feature_id"], "reason": rv["reason"]} for rv in rep["review_items"][:20]
         ]
-    if saved_gpkg:
-        out_payload["output_path"] = saved_gpkg
-    if review_pin_info:
-        out_payload["review_layer"] = review_pin_info["issue_layer"]
+    if path:
+        out_payload.update(output_path=path, output_table=table)
+    if review_layer:
+        out_payload["review_layer"] = review_layer["issue_layer"]
+    if warnings:
+        out_payload["warnings"] = warnings
     return out_payload
 
 
+def _folder_datasets(folder: str, recursive: bool) -> tuple[list[tuple[str, str]], list[str]]:
+    """Every vector dataset below a folder as (source, label), and the GeoPackages that cannot be read."""
+    files: list[str] = []
+    for base, dirs, names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if recursive and not d.startswith(".") and d != "__pycache__")
+        files += [os.path.join(base, n) for n in sorted(names)
+                  if n.lower().endswith((".gpkg", ".shp", ".geojson", ".json", ".fgb")) and not n.startswith(".")]
+    datasets, unreadable = [], []
+    for path in files:
+        label = os.path.relpath(path, folder)
+        if not path.lower().endswith(".gpkg"):
+            datasets.append((path, label))
+            continue
+        try:
+            with closing(sqlite3.connect(to_sqlite_ro_uri(path), uri=True)) as con:
+                tables = [r[0] for r in con.execute("SELECT table_name FROM gpkg_contents WHERE data_type='features' ORDER BY table_name")]
+            datasets += [(f"{path}|layername={t}", f"{label}::{t}") for t in tables]
+        except sqlite3.Error:
+            unreadable.append(label)
+    return datasets, unreadable
+
+
+@export_tool
 def _handle_geoqc_audit_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     from qgis.core import QgsVectorLayer
 
@@ -2248,138 +2393,80 @@ def _handle_geoqc_audit_folder(args: dict[str, Any], settings: SettingsStore) ->
         act = ConnectedFolderStore(settings).active_folders()
         if not act:
             return tool_error(
-                "Belum ada Connected Folder yang aktif. Aktifkan folder GIS di menu Folders terlebih dahulu.",
+                "No Connected Folder is active. Enable a GIS folder in the Folders dialog first.",
                 code="NO_ACTIVE_FOLDER",
             )
         matched_cf = act[0]
         folder_abs = matched_cf.path
 
     if not os.path.isdir(folder_abs):
-        return tool_error(f"Folder '{folder_abs}' tidak ditemukan.", code="FOLDER_NOT_FOUND")
+        return tool_error(f"Folder '{folder_abs}' not found.", code="FOLDER_NOT_FOUND")
 
-    recursive = bool(args.get("recursive", True))
-    max_datasets = max(1, min(60, int(args.get("max_datasets") or 25)))
+    max_datasets = args.get("max_datasets", 25)
+    limit = args.get("max_features", _FOLDER_FEATURES)
     preset_key = normalize_preset_name(str(args.get("preset") or "auto"))
-    exts = (".gpkg", ".shp", ".geojson", ".json", ".fgb")
+    report = _report_file(args, settings)
+    _stop_if_cancelled()
 
-    discovered_files: list[str] = []
-    if recursive:
-        for r_dir, d_names, f_names in os.walk(folder_abs):
-            d_names[:] = [d for d in d_names if not d.startswith(".") and d != "__pycache__"]
-            for fn in sorted(f_names):
-                if fn.lower().endswith(exts) and not fn.startswith("."):
-                    discovered_files.append(os.path.join(r_dir, fn))
-                    if len(discovered_files) >= max_datasets:
-                        break
-            if len(discovered_files) >= max_datasets:
-                break
-    else:
-        for fn in sorted(os.listdir(folder_abs)):
-            full_p = os.path.join(folder_abs, fn)
-            if os.path.isfile(full_p) and fn.lower().endswith(exts) and not fn.startswith("."):
-                discovered_files.append(full_p)
-                if len(discovered_files) >= max_datasets:
-                    break
-
+    datasets, unreadable = _folder_datasets(folder_abs, arg_flag(args, "recursive", True))
     dataset_audits: list[dict[str, Any]] = []
     distinct_crs: list[str] = []
-    pass_cnt = 0
-    fail_cnt = 0
-
-    for fp in discovered_files:
-        rel_lbl = os.path.relpath(fp, folder_abs)
-        sub_uris: list[tuple[str, str]] = []
-        if fp.lower().endswith(".gpkg"):
-            try:
-                con = sqlite3.connect(to_sqlite_ro_uri(fp), uri=True)
-                try:
-                    rows = con.execute("SELECT table_name FROM gpkg_contents WHERE data_type='features'").fetchall()
-                    for (tname,) in rows[:10]:
-                        sub_uris.append((f"{fp}|layername={tname}", f"{rel_lbl}::{tname}"))
-                finally:
-                    con.close()
-            except Exception:
-                sub_uris.append((fp, rel_lbl))
-        else:
-            sub_uris.append((fp, rel_lbl))
-
-        for uri, lbl in sub_uris:
-            if len(dataset_audits) >= max_datasets:
-                break
-            vl = QgsVectorLayer(uri, lbl, "ogr")
+    opened = 0
+    for uri, lbl in datasets:
+        if len(dataset_audits) >= max_datasets:
+            break
+        opened += 1
+        vl = QgsVectorLayer(uri, lbl, "ogr")
+        try:
             if not vl.isValid():
-                continue
-            if is_run_cancelled():
-                del vl
-                break
-            try:
-                recs, _, _ = _extract_planar_records_from_qgis_layer(vl, max_features=2500)
-                scrs = vl.crs()
-                c_auth = scrs.authid() if scrs.isValid() else "UNKNOWN"
-                if c_auth not in distinct_crs:
-                    distinct_crs.append(c_auth)
-                wb = layer_wgs84_bounds(vl)
-                aud = audit_wkt_records(
-                    recs,
-                    layer_name=lbl,
-                    crs_authid=c_auth,
-                    is_geographic_degrees=bool(scrs.isValid() and scrs.isGeographic()),
-                    crs_wkt_or_desc=scrs.description() if scrs.isValid() else "",
-                    wgs84_bounds=wb,
-                    preset=preset_key,
-                    max_issues_returned=25,
-                )
-                if aud["verdict"] == "PASS":
-                    pass_cnt += 1
-                else:
-                    fail_cnt += 1
+                if not uri.lower().endswith(".json"):  # most .json files are no maps
+                    unreadable.append(lbl)
+            elif vl.isSpatial():
+                aud = _audit_qgis_layer(vl, limit, preset_key, lbl)
+                aud["issues"] = aud["issues"][:_FOLDER_REPORT_ROWS]
                 dataset_audits.append(aud)
-            finally:
-                del vl
-                release_qgis_handle()
+                if aud["crs"] not in distinct_crs:
+                    distinct_crs.append(aud["crs"])
+        finally:
+            close_connections(vl)
+            del vl
+            release_qgis_handle()
 
+    verdicts = [a["verdict"] for a in dataset_audits]
     crs_summary = {
         "folder": folder_abs,
         "connected_folder": matched_cf.label if matched_cf else "",
         "datasets_scanned": len(dataset_audits),
+        "datasets_not_scanned": len(datasets) - opened,
         "distinct_crs": distinct_crs,
         "crs_consistent": len(distinct_crs) <= 1 and ("UNKNOWN" not in distinct_crs),
-        "passed_datasets": pass_cnt,
-        "failed_datasets": fail_cnt,
+        "passed_datasets": verdicts.count("PASS"),
+        "failed_datasets": verdicts.count("FAIL"),
+        "partial_datasets": verdicts.count("PARTIAL"),
     }
-
-    saved_html = ""
-    raw_html = str(args.get("report_html_path") or "").strip()
-    if raw_html:
-        if not raw_html.lower().endswith(".html"):
-            raw_html += ".html"
-        res_h, _, err_h = resolve_in_connected_folders(raw_html, require_write=True, settings=settings)
-        if err_h:
-            return tool_error(err_h, code="FOLDER_PERMISSION_DENIED")
-        os.makedirs(os.path.dirname(res_h), exist_ok=True)
-        with open(res_h, "w", encoding="utf-8") as fh:
-            fh.write(render_geoqc_html_report(f"Laporan Batch GeoQC — {os.path.basename(folder_abs)}", dataset_audits, crs_summary))
-        saved_html = res_h
-
-    compact_rows = [
-        {
-            "dataset": a["layer"],
-            "crs": a["crs"],
-            "features": a["feature_count"],
-            "quality_score": a["quality_score"],
-            "verdict": a["verdict"],
-            "total_issues": a["total_issues"],
-            "issue_counts_by_code": a["issue_counts_by_code"],
-        }
-        for a in dataset_audits
-    ]
     out: dict[str, Any] = {
         "status": "ok",
         "crs_and_gate_summary": crs_summary,
-        "datasets": compact_rows,
+        "datasets": [
+            {
+                "dataset": a["layer"],
+                "crs": a["crs"],
+                "features": a["feature_count"],
+                "quality_score": a["quality_score"],
+                "verdict": a["verdict"],
+                "total_issues": a["total_issues"],
+                "issue_counts_by_code": a["issue_counts_by_code"],
+                **({"partial_reasons": a["partial_reasons"]} if a.get("partial_reasons") else {}),
+            }
+            for a in dataset_audits
+        ],
     }
-    if saved_html:
-        out["report_html_path"] = saved_html
+    if unreadable:
+        out["unreadable_files"] = unreadable[:50]
+    if report:
+        _save_report(report, render_geoqc_html_report(
+            f"GeoQC Batch Report — {os.path.basename(folder_abs)}", dataset_audits, {**crs_summary, "unreadable_files": unreadable[:50]}))
+        out["report_html_path"] = report
     return out
 
 
@@ -2388,14 +2475,16 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
         name="geoqc_audit_layer",
         category="geoqc",
         danger="read",
-        dynamic_danger=lambda a: "write" if (a.get("create_issue_layer") or a.get("report_html_path")) else "read",
+        dynamic_danger=lambda a: "write" if (arg_flag(a, "create_issue_layer") or a.get("report_html_path")) else "read",
         description=(
             "Run a comprehensive GeoQC Spatial Quality & Topology Audit on an active QGIS vector layer "
-            "(or cross-layer pair) with size-normalized quality scoring (0-100), PASS/FAIL gate, CRS/axis/datum "
+            "(or cross-layer pair) with size-normalized quality scoring (0-100), PASS/FAIL/PARTIAL gate, CRS/axis/datum "
             "checks, built-in Indonesian presets (`batas-administrasi`, `bidang-tanah`, `kawasan-hutan`, `jalan`, "
             "`konsesi-kawasan-hutan`), optional pinpointing `QC_Issues_<layer>` layer, and optional HTML report. "
-            "Decide by `verdict`, not by `quality_score` alone. Preset thresholds are GeoQC defaults, not an official "
-            "BIG/SNI compliance check."
+            "Decide by `verdict`, not by `quality_score` alone. PARTIAL means that no error was found but not everything was "
+            "checked: `partial_reasons` says what was left out, so never report it as passed. Sizes are in metres for "
+            "every CRS. The issue layer has every issue, the reply only the first ones (the most serious). Preset "
+            "thresholds are GeoQC defaults, not an official BIG/SNI compliance check."
         ),
         parameters={
             "type": "object",
@@ -2417,9 +2506,10 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
                 "issue_layer_name": {"type": "string", "description": "Optional custom name for the issue pin layer."},
                 "report_html_path": {
                     "type": "string",
-                    "description": "Optional output `.html` path inside a Read & Write Connected Folder.",
+                    "description": "Optional output `.html` path inside a Read & Write Connected Folder. Only an older GeoQC report is written over.",
                 },
-                "max_features": {"type": "integer", "minimum": 100, "maximum": 100000, "description": "Max features to scan (default 50000)."},
+                "max_features": {"type": "integer", "minimum": 100, "maximum": _MAX_AUDIT_FEATURES, "description": f"Max features to scan (default {_AUDIT_FEATURES}). When the layer has more, the verdict is at best PARTIAL."},
+                "max_issues_returned": {"type": "integer", "minimum": 10, "maximum": 500, "description": "Issues listed in the reply (default 120); the counts always cover all of them."},
             },
             "required": ["layer"],
         },
@@ -2430,11 +2520,13 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
         name="geoqc_repair_safely",
         category="geoqc",
         danger="write",
+        dynamic_danger=overwrite_danger,
         description=(
             "Non-destructive GeoQC geometry, polygon-coverage, or road-network repair: NEVER mutates the source layer, "
-            "creates `<layer>_geoqc_clean` (and optional `.gpkg`), enforces Hausdorff `max_shape_shift` & area-delta safety "
-            "rollback in every mode (also after overlap removal, gap filling and road snapping), flags ambiguous or rolled-back "
-            "geometries in `QC_Review_<layer>` for human review, and returns before/after metrics."
+            "creates `<layer>_geoqc_clean` with all features (and optional `.gpkg`), enforces Hausdorff `max_shape_shift` & area-delta "
+            "safety rollback in every mode (also after overlap removal, gap filling and road snapping), flags ambiguous or rolled-back "
+            "geometries in `QC_Review_<layer>` for human review, and returns before/after metrics. The column `geoqc_status` says "
+            "what happened to each feature (unchanged, repaired, split, flagged). Tell the user about every entry in `warnings`."
         ),
         parameters={
             "type": "object",
@@ -2447,17 +2539,19 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
                         "'safe' (default: duplicate-vertex cleanup only, zero shape shift), "
                         "'intrinsic' (+ make_valid & sliver part drop with Hausdorff safety rollback), "
                         "'coverage' (+ deterministic polygon overlap erase & small enclosed gap fill), "
-                        "'roads' (snap small road endpoint gaps & node crossings)."
+                        "'roads' (connect road ends that stop short of another road, and split roads at crossings and junctions; "
+                        "every piece is a feature of its own, and flyovers are split too: check the review layer)."
                     ),
                 },
                 "duplicate_vertex_tolerance": {"type": "number", "minimum": 0.0, "description": "Vertex deduplication distance in metres (default 0.0 exact)."},
-                "sliver_area_threshold": {"type": "number", "minimum": 0.0, "description": "Sub-part sliver area threshold in m² for intrinsic/coverage modes (default 1.0)."},
-                "gap_area_threshold": {"type": "number", "minimum": 0.0, "description": "Maximum enclosed gap area in m² to fill in coverage mode (default 10.0)."},
-                "max_shape_shift": {"type": "number", "minimum": 0.0, "description": "Maximum allowed Hausdorff shift in metres before reverting feature for human review (default 5.0)."},
-                "max_relative_area_change": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Max relative area delta ratio (default 0.05 = 5%)."},
-                "road_snap_tolerance": {"type": "number", "minimum": 0.01, "description": "Endpoint snap tolerance in metres when mode='roads' (default 1.0)."},
-                "output_name": {"type": "string", "description": "Optional name for the repaired output layer."},
-                "output_path": {"type": "string", "description": "Optional `.gpkg` output path inside a Read & Write Connected Folder."},
+                "sliver_area_threshold": {"type": "number", "minimum": 0.0, "description": "Sub-part sliver area threshold in m² for intrinsic/coverage modes (default 1.0, 0 = keep all parts)."},
+                "gap_area_threshold": {"type": "number", "minimum": 0.0, "description": "Maximum enclosed gap area in m² to fill in coverage mode (default 10.0, 0 = fill nothing)."},
+                "max_shape_shift": {"type": "number", "minimum": 0.0, "description": "Maximum allowed Hausdorff shift in metres before reverting feature for human review (default 5.0, 0 = no shift allowed)."},
+                "max_relative_area_change": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Max relative area delta ratio (default 0.05 = 5%, 0 = no change allowed)."},
+                "road_snap_tolerance": {"type": "number", "minimum": 0.0, "description": "Endpoint snap tolerance in metres when mode='roads' (default 1.0, 0 = move nothing)."},
+                "output_name": {"type": "string", "description": "Optional name for the repaired output layer; with `output_path` also the table name."},
+                "output_path": {"type": "string", "description": "Optional `.gpkg` output path inside a Read & Write Connected Folder. Other tables in that file are kept."},
+                "overwrite": {"type": "boolean", "description": "Replace a table of the same name in `output_path`. Only when the user asked for it (default false). The source table is never replaced."},
                 "create_review_layer": {"type": "boolean", "description": "Create `QC_Review_<layer>` pin layer for features kept unchanged for human review (default true)."},
             },
             "required": ["layer"],
@@ -2473,7 +2567,8 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
         description=(
             "Batch GeoQC folder scanner across `.gpkg`, `.shp`, `.geojson`, and `.fgb` inside a Connected Folder: "
             "audits multi-dataset CRS/datum consistency, runs GeoQC quality scoring per layer, and optionally exports "
-            "a standalone multi-layer HTML GeoQC Report."
+            "a standalone multi-layer HTML GeoQC Report. The verdict PARTIAL means that no error was found but not everything "
+            "was checked. Also report `datasets_not_scanned` and `unreadable_files` to the user."
         ),
         parameters={
             "type": "object",
@@ -2486,7 +2581,8 @@ def register_geoqc_tools(registry: ToolRegistry, settings: SettingsStore) -> Non
                 },
                 "recursive": {"type": "boolean", "description": "Scan subfolders recursively (default true)."},
                 "max_datasets": {"type": "integer", "minimum": 1, "maximum": 60, "description": "Maximum vector layers/tables to scan (default 25)."},
-                "report_html_path": {"type": "string", "description": "Optional `.html` report path inside a Read & Write Connected Folder."},
+                "max_features": {"type": "integer", "minimum": 100, "maximum": _MAX_AUDIT_FEATURES, "description": f"Max features to scan in each dataset (default {_FOLDER_FEATURES})."},
+                "report_html_path": {"type": "string", "description": "Optional `.html` report path inside a Read & Write Connected Folder. Only an older GeoQC report is written over."},
             },
         },
         handler=lambda a: _handle_geoqc_audit_folder(a, settings),

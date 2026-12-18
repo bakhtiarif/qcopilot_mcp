@@ -86,7 +86,7 @@ SOURCES: dict[str, dict[str, Any]] = {
         "kind": "vector",
         "coverage": "Indonesia: latest 15 M5.0+ events, latest 15 felt events, or the latest event",
         "license": "Open data from BMKG (attribution required)",
-        "attribution": "Sumber: BMKG (Badan Meteorologi, Klimatologi, dan Geofisika)",
+        "attribution": "Source: BMKG (Badan Meteorologi, Klimatologi, dan Geofisika)",
         "options": "feed: latest_m5 (default), felt, latest; bbox optional",
     },
     "open_meteo": {

@@ -16,13 +16,14 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from ..core.compat import fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform, qgs_field
+from ..core.approval import Notice
+from ..core.compat import fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform, qgs_field, qt_enum
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.settings import SettingsStore
 from ..core.spatial_harness import resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
+from ..core.unsaved_work import EDIT_PREFIX, layer_losses, project_losses, project_notices, rollback_notices
 
-_EDIT_PREFIX = "Q-Copilot MCP"
 _MAX_TARGET_PREVIEW = 20
 _FIELD_TYPES = ("string", "integer", "long", "double", "bool", "date", "datetime")
 _PROJECT_SUFFIXES = (".qgz", ".qgs")
@@ -392,7 +393,7 @@ def _edit_features(args: dict[str, Any]) -> dict[str, Any]:
     was_editing, err = _start_editing(lyr)
     if err:
         return err
-    lyr.beginEditCommand(f"{_EDIT_PREFIX}: {action} features")
+    lyr.beginEditCommand(f"{EDIT_PREFIX}: {action} features")
     try:
         if action == "add":
             items = args.get("features")
@@ -567,7 +568,7 @@ def _calculate_field(args: dict[str, Any]) -> dict[str, Any]:
             return tool_error(f"Expression error on feature {feat.id()}: {expr.evalErrorString()}", code="BAD_EXPRESSION")
         values.append((feat.id(), val))
 
-    lyr.beginEditCommand(f"{_EDIT_PREFIX}: Field Calculator {fname}")
+    lyr.beginEditCommand(f"{EDIT_PREFIX}: Field Calculator {fname}")
     if idx < 0:
         kind = str(args.get("field_type") or "").strip().lower()
         if not kind:
@@ -601,7 +602,7 @@ def _manage_fields(args: dict[str, Any]) -> dict[str, Any]:
     was_editing, err = _start_editing(lyr)
     if err:
         return err
-    lyr.beginEditCommand(f"{_EDIT_PREFIX}: {action} fields")
+    lyr.beginEditCommand(f"{EDIT_PREFIX}: {action} fields")
     done: list[str] = []
     try:
         if action == "add":
@@ -734,16 +735,13 @@ def _set_layer_properties(args: dict[str, Any]) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------------------------- project
 
-def _unsaved_work() -> list[str]:
-    proj = _project()
-    issues = []
-    empty_new = not proj.fileName() and not proj.mapLayers()
-    if proj.isDirty() and not empty_new:  # an empty unsaved project only holds CRS/title: nothing to lose
-        issues.append("the project has unsaved changes")
-    edited = [lyr_.name() for lyr_ in proj.mapLayers().values() if is_vector_layer(lyr_) and lyr_.isEditable() and lyr_.isModified()]
-    if edited:
-        issues.append(f"layers with unsaved edits: {', '.join(edited[:8])}")
-    return issues
+def _refuse_loss(action: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    lost = [] if arg_flag(args, "discard_unsaved_changes") else project_losses()
+    if not lost:
+        return None
+    return tool_error(f"{action} would throw away work. {'; '.join(lost)}. Nothing was changed.", code="UNSAVED_CHANGES",
+                      suggestion="Ask the user what to keep: save_project, manage_layer_editing(action='save') for edits, export_layer for "
+                                 "temporary layers. Pass discard_unsaved_changes=true only when the user wants to lose all of it.")
 
 
 def _discard_work() -> None:
@@ -781,23 +779,30 @@ def _save_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
     if not ok:
         return tool_error(f"Could not save the project: {proj.error()}", code="SAVE_FAILED")
     out: dict[str, Any] = {"status": "ok", "project_file": proj.fileName()}
-    pending = [lyr_.name() for lyr_ in proj.mapLayers().values() if is_vector_layer(lyr_) and lyr_.isEditable() and lyr_.isModified()]
-    if pending:
-        out["note"] = ("Saving the project does not save layer edits. Still pending: " + ", ".join(pending[:8])
-                       + ". Use manage_layer_editing(action='save').")
+    unsaved = [text for lyr_ in proj.mapLayers().values() for text in layer_losses(lyr_)]
+    if unsaved:
+        out["note"] = (f"The project file does not contain: {'; '.join(unsaved[:12])}. Save edits with manage_layer_editing(action='save') "
+                       "and temporary layers with export_layer.")
     return out
 
 
-def _open_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
+def _project_to_open(args: dict[str, Any], settings: SettingsStore) -> tuple[str, dict[str, Any] | None]:
     target, err = _project_path(str(args.get("path") or ""), settings, write=False)
+    if err is None and not os.path.isfile(target):
+        err = tool_error(f"Project file not found: {target}", code="FILE_NOT_FOUND")
+    return target, err or _refuse_loss("Opening another project", args)
+
+
+def _open_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
+    from qgis.core import Qgis, QgsProject
+
+    target, err = _project_to_open(args, settings)
     if err:
         return err
-    if not os.path.isfile(target):
-        return tool_error(f"Project file not found: {target}", code="FILE_NOT_FOUND")
-    issues = _unsaved_work()
-    if issues and not args.get("discard_unsaved_changes"):
-        return tool_error("Opening another project would lose work: " + "; ".join(issues) + ".", code="UNSAVED_CHANGES",
-                          suggestion="Ask the user, then save_project / manage_layer_editing(save) first, or pass discard_unsaved_changes=true.")
+    only_file = qt_enum(Qgis, "ProjectReadFlag.DontResolveLayers") or QgsProject.FlagDontResolveLayers
+    probe = QgsProject()
+    if not probe.read(target, only_file):
+        return tool_error(f"QGIS cannot read this project: {probe.error()}. The current project stays open.", code="OPEN_FAILED")
     _discard_work()
     iface = _iface()
     ok = iface.addProject(target) if iface is not None else _project().read(target)
@@ -807,14 +812,17 @@ def _open_project(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
     return {"status": "ok", "project_file": proj.fileName(), "crs": proj.crs().authid(), "layer_count": len(proj.mapLayers())}
 
 
-def _new_project(args: dict[str, Any]) -> dict[str, Any]:
-    issues = _unsaved_work()
-    if issues and not args.get("discard_unsaved_changes"):
-        return tool_error("A new project would lose work: " + "; ".join(issues) + ".", code="UNSAVED_CHANGES",
-                          suggestion="Ask the user, then save_project first, or pass discard_unsaved_changes=true.")
-    crs = _parse_crs(args.get("crs")) if args.get("crs") else None
-    if args.get("crs") and crs is None:
+def _check_new_project(args: dict[str, Any]) -> dict[str, Any] | None:
+    if args.get("crs") and _parse_crs(args["crs"]) is None:
         return tool_error(f"Unknown CRS '{args['crs']}'.", code="BAD_CRS")
+    return _refuse_loss("A new project", args)
+
+
+def _new_project(args: dict[str, Any]) -> dict[str, Any]:
+    err = _check_new_project(args)
+    if err:
+        return err
+    crs = _parse_crs(args.get("crs"))
     _discard_work()
     iface = _iface()
     if iface is not None:
@@ -854,9 +862,15 @@ _TARGET_PARAMS = {
 
 
 def _editing_danger(args: dict[str, Any]) -> str:
-    if args.get("commit") or str(args.get("action") or "").lower() in ("delete", "save", "rollback"):
+    if args.get("commit") or args.get("action") in ("delete", "save", "rollback"):
         return "destructive"
     return "write"
+
+
+def _editing_notices(args: dict[str, Any]) -> list[Notice]:
+    if args.get("action") != "rollback":
+        return []
+    return rollback_notices(_project().mapLayers().values() if arg_flag(args, "all_layers") else [_target_layer(args)[0]])
 
 
 def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> None:
@@ -907,8 +921,9 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
             "geometry_wkt": {"type": "string", "description": "WKT geometry for add (one feature) or update, e.g. 'POINT(106.82 -6.17)'."},
             "geometry_crs": {"type": "string", "description": "CRS of the WKT coordinates (default: the layer's CRS), e.g. 'EPSG:4326'."},
             "attributes": {"type": "object", "description": "Field name -> value. For add: the new feature's values; for update: values to set."},
-            "features": {"type": "array", "description": "For add: several features, each {geometry_wkt, geometry_crs?, attributes?}.",
-                         "items": {"type": "object"}},
+            "features": {"type": "array", "description": "For add: several features instead of geometry_wkt + attributes.",
+                         "items": {"type": "object", "properties": {
+                             "geometry_wkt": {"type": "string"}, "geometry_crs": {"type": "string"}, "attributes": {"type": "object"}}}},
             **_TARGET_PARAMS,
             "commit": _COMMIT_PARAM,
         }, "required": ["action"]},
@@ -919,6 +934,7 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
         category="editing",
         danger="write",
         dynamic_danger=_editing_danger,
+        notices=_editing_notices,
         description=("Toggle Editing, Save Layer Edits or Rollback Edits on a vector layer (or all layers with all_layers=true), "
                      "or report the pending edits (action='status')."),
         parameters={"type": "object", "properties": {
@@ -958,7 +974,9 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
         parameters={"type": "object", "properties": {
             "layer": _LAYER_PARAM,
             "action": {"type": "string", "enum": ["add", "delete", "rename"]},
-            "fields": {"type": "array", "description": "For add: [{name, type, length?, precision?}].", "items": {"type": "object"}},
+            "fields": {"type": "array", "description": "For add: the new fields.", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "type": {"type": "string", "enum": list(_FIELD_TYPES), "description": "Default: string."},
+                "length": {"type": "integer"}, "precision": {"type": "integer"}}, "required": ["name"]}},
             "names": {"type": "array", "items": {"type": "string"}, "description": "For delete: field names."},
             "field": {"type": "string", "description": "For rename: current field name."},
             "new_name": {"type": "string", "description": "For rename: new field name."},
@@ -978,9 +996,16 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
             "crs": {"type": "string", "description": "Assign this CRS to the layer, e.g. 'EPSG:32748' (does not reproject)."},
             "opacity": {"type": "number", "minimum": 0, "maximum": 1},
             "filter": {"type": "string", "description": "Provider Feature Filter, e.g. \"province\" = 'Jawa Barat'; '' removes it."},
-            "scale_visibility": {"anyOf": [{"type": "boolean"}, {"type": "object"}], "description": "false to disable, or {minimum_scale, maximum_scale} as scale denominators "
-                                                "(minimum = most zoomed out, e.g. 100000; maximum = most zoomed in, e.g. 1000)."},
-            "add_join": {"type": "object", "description": "{join_layer, join_field, target_field, fields?, prefix?}."},
+            "scale_visibility": {"anyOf": [{"type": "boolean"}, {"type": "object", "properties": {
+                "minimum_scale": {"type": "number"}, "maximum_scale": {"type": "number"}}}],
+                "description": "false to disable, or scale denominators (minimum = most zoomed out, e.g. 100000; maximum = most zoomed in, e.g. 1000)."},
+            "add_join": {"type": "object", "description": "Join the attributes of another layer.", "properties": {
+                "join_layer": {"type": "string", "description": "Name or ID of the other layer."},
+                "join_field": {"type": "string", "description": "Key field on the other layer."},
+                "target_field": {"type": "string", "description": "Key field on this layer."},
+                "fields": {"type": "array", "items": {"type": "string"}, "description": "Only these fields of the other layer."},
+                "prefix": {"type": "string", "description": "Prefix of the joined fields (default: layer name + '_')."},
+            }, "required": ["join_layer", "join_field", "target_field"]},
             "remove_join": {"type": "string", "description": "Name or ID of the joined layer to remove."},
         }},
         handler=_set_layer_properties,
@@ -989,6 +1014,7 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
         name="save_project",
         category="project",
         danger="write",
+        dynamic_danger=overwrite_danger,
         description=("Save the project (Project > Save), or Save As to `path` inside a Read & Write Connected Folder "
                      "(.qgz by default). Layer edits are saved separately with manage_layer_editing."),
         parameters={"type": "object", "properties": {
@@ -1001,26 +1027,30 @@ def register_editing_tools(registry: ToolRegistry, settings: SettingsStore) -> N
         name="open_project",
         category="project",
         danger="destructive",
-        description=("Open a .qgz/.qgs project from a Connected Folder (Project > Open). Refuses when the current project "
-                     "or layers have unsaved changes unless discard_unsaved_changes=true; ask the user first."),
+        description=("Open a .qgz/.qgs project from a Connected Folder (Project > Open). Refuses while unsaved project changes, "
+                     "layer edits or temporary layers would be lost, unless discard_unsaved_changes=true; ask the user first."),
         parameters={"type": "object", "properties": {
             "path": {"type": "string", "description": "Project file path."},
-            "discard_unsaved_changes": {"type": "boolean", "description": "Drop unsaved project changes and layer edits."},
+            "discard_unsaved_changes": {"type": "boolean", "description": "Throw away unsaved project changes, layer edits and temporary layers. The user is always asked inside QGIS."},
         }, "required": ["path"]},
         handler=lambda a: _open_project(a, settings),
+        precheck=lambda a: _project_to_open(a, settings)[1],
+        notices=lambda a: project_notices(),
     ))
     registry.register(ToolSpec(
         name="new_project",
         category="project",
         danger="destructive",
-        description=("Start a new empty project (Project > New), optionally with a project CRS and title. Refuses when "
-                     "there are unsaved changes unless discard_unsaved_changes=true; ask the user first."),
+        description=("Start a new empty project (Project > New), optionally with a project CRS and title. Refuses while unsaved "
+                     "work would be lost, unless discard_unsaved_changes=true; ask the user first."),
         parameters={"type": "object", "properties": {
             "crs": {"type": "string", "description": "Project CRS, e.g. 'EPSG:32748'."},
             "title": {"type": "string", "description": "Project title."},
-            "discard_unsaved_changes": {"type": "boolean"},
+            "discard_unsaved_changes": {"type": "boolean", "description": "Throw away unsaved project changes, layer edits and temporary layers. The user is always asked inside QGIS."},
         }},
         handler=_new_project,
+        precheck=_check_new_project,
+        notices=lambda a: project_notices(),
     ))
     registry.register(ToolSpec(
         name="set_project_crs",

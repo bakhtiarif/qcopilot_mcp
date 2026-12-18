@@ -17,7 +17,8 @@ def _spec(**kw):
 
 class ApprovalNameTests(unittest.TestCase):
     def test_approval_name_default(self):
-        self.assertEqual(_spec().approval_name({"tool": "kugi.export"}), "call_plugin_tool")
+        self.assertEqual(_spec().approval_name({"tool": "kugi.export"}), "call_plugin_tool:read")
+        self.assertEqual(_spec(danger="write").approval_name({"action": "rename"}), "call_plugin_tool:rename:write")
 
     def test_approval_name_custom(self):
         spec = _spec(approval_key=lambda a: f"call_plugin_tool:{a.get('tool')}")
@@ -47,14 +48,14 @@ class PrecheckTests(unittest.TestCase):
 
 class HumanizeTests(unittest.TestCase):
     def test_humanize_plugin_tools(self):
-        self.assertIn("kugi.export", guard.humanize_tool_call("call_plugin_tool", {"tool": "kugi.export"}, lang="en"))
-        text = guard.humanize_tool_call("trigger_plugin_action", {"id": "kugi:Vector/KUGI/KUGI"}, lang="en")
+        self.assertIn("kugi.export", guard.humanize_tool_call("call_plugin_tool", {"tool": "kugi.export"}))
+        text = guard.humanize_tool_call("trigger_plugin_action", {"id": "kugi:Vector/KUGI/KUGI"})
         self.assertIn("Vector/KUGI/KUGI", text)
         self.assertNotIn("kugi:", text)
 
-    def test_humanize_plugin_tools_id(self):
-        self.assertEqual(guard.humanize_tool_call("call_plugin_tool", {"tool": "a.b"}, lang="id"), "Panggil tool plugin a.b")
-        self.assertEqual(guard.humanize_tool_call("trigger_plugin_action", {"id": "k:M/N"}, lang="id"), "Buka menu plugin M/N")
+    def test_humanize_plugin_tools_exact(self):
+        self.assertEqual(guard.humanize_tool_call("call_plugin_tool", {"tool": "a.b"}), "Call plugin tool a.b")
+        self.assertEqual(guard.humanize_tool_call("trigger_plugin_action", {"id": "k:M/N"}), "Open plugin menu M/N")
 
 
 class ApprovalNameFailClosedTests(unittest.TestCase):

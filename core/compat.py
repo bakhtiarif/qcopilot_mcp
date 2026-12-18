@@ -6,7 +6,7 @@ Solves:
 1. Main-Thread Qt/SIP C++ Affinity Guard (`is_main_qt_thread`, `capture_qgis_net_config`): prevents background
    Python worker threads from ever calling non-thread-safe `QgsSettings`, `QgsApplication`, or `QgsProviderMetadata` C++ APIs.
 2. PyQt5 (QGIS 3.28-3.44) vs PyQt6 (QGIS 4.0+) enum scoping, `QMetaType`/`QVariant` field types, and `exec()`.
-3. Windows NTFS mandatory file locking (`[WinError 32]`): detaches open QGIS canvas layers and forces GC before writes.
+3. Windows NTFS mandatory file locking (`[WinError 32]`): open layers let go of a file before it is replaced or moved.
 4. Windows RFC 8089 SQLite read-only URIs (`file:///C:/.../file.gpkg?mode=ro` & UNC shares).
 5. Windows GDAL VSI forward-slash normalization (`/vsizip/C:/...`).
 6. Cross-drive `os.path.relpath` protection (`C:\\` vs `D:\\` and UNC `\\\\server\\share`).
@@ -356,6 +356,14 @@ def qgis_layout_mm_unit() -> Any:
     return qt_enum(QgsUnitTypes, "LayoutUnit.LayoutMillimeters", "LayoutMillimeters")
 
 
+def render_unit(name: str) -> Any:
+    """Unit of symbol and text sizes, "Millimeters" or "Points" (`Qgis.RenderUnit`, or `QgsUnitTypes` before QGIS 3.30)."""
+    from qgis.core import Qgis, QgsUnitTypes
+
+    units = getattr(Qgis, "RenderUnit", None)
+    return getattr(units, name) if units is not None else getattr(QgsUnitTypes, f"Render{name}")
+
+
 def qgis_no_geometry_flag() -> Any:
     """Resolves `NoGeometry` feature-request flag across QGIS 4.x (`Qgis.FeatureRequestFlag`) and QGIS 3.x."""
     try:
@@ -487,83 +495,159 @@ def release_qgis_handle(*_objs: Any) -> None:
     gc.collect()
 
 
+def layer_file(layer: Any) -> tuple[str, str]:
+    """(local file, table name) a layer reads from; ("", "") for memory, server and online layers."""
+    try:
+        from qgis.core import QgsProviderRegistry
+
+        provider, source = str(layer.providerType() or ""), str(layer.source() or "")
+        parts = QgsProviderRegistry.instance().decodeUri(provider, source) or {}
+        path = str(clean_attr_value(parts.get("path")) or "")
+        if not path and provider in ("ogr", "gdal", "delimitedtext", "spatialite"):
+            path = source.split("|", 1)[0].strip()
+        return (path, str(clean_attr_value(parts.get("layerName")) or "")) if path else ("", "")
+    except Exception as exc:
+        logging.getLogger("q_copilot_mcp").debug("Could not read the source of a layer: %s", exc)
+        return "", ""
+
+
+def layers_on_paths(paths: list[str]) -> list[Any]:
+    """Project layers that read from these files, or from a file inside one of these folders."""
+    from qgis.core import QgsProject
+
+    keys = [norm_path_key(p) for p in paths if p]
+    found = []
+    for layer in QgsProject.instance().mapLayers().values():
+        path = layer_file(layer)[0]
+        key = norm_path_key(path) if path else ""
+        if key and any(key == k or key.startswith(k.rstrip("\\/") + os.sep) for k in keys):
+            found.append(layer)
+    return found
+
+
+def unsaved_edits(layers: list[Any]) -> list[str]:
+    """Names of the layers whose edits have not been saved yet."""
+    return [lyr.name() for lyr in layers if is_vector_layer(lyr) and lyr.isEditable() and lyr.isModified()]
+
+
+def close_connections(layer: Any) -> None:
+    """
+    Closes the file connections QGIS keeps for a layer it has read or drawn. Without this the file stays locked
+    on Windows until the running tool has finished, even after the layer is gone.
+    """
+    provider = layer.dataProvider()
+    if provider is not None and layer.providerType() == "ogr":
+        provider.reloadData()
+
+
+def detach_layers(layers: list[Any]) -> list[dict[str, Any]]:
+    """
+    Makes layers let go of their files, so Windows allows replacing or moving them. The layers stay in the
+    project with their ID, style, joins and place; `reattach_canvas_layers` links them again.
+    Unsaved edits are lost, so check `unsaved_edits` first.
+    """
+    if not layers or not is_main_qt_thread():
+        return []
+    stop_and_wait_canvas_rendering()
+    records: list[dict[str, Any]] = []
+    for layer in layers:
+        vector, path = is_vector_layer(layer), layer_file(layer)[0]
+        record = {
+            "layer": layer,
+            "name": layer.name(),
+            "provider": layer.providerType(),
+            "source": layer.source(),
+            "path": path,
+            "real_path": os.path.realpath(path),
+            "crs": layer.crs(),
+            "selection": list(layer.selectedFeatureIds()) if vector else [],
+            "editing": bool(vector and layer.isEditable()),
+        }
+        if record["editing"]:
+            layer.rollBack()
+        blocked = layer.blockSignals(True)  # an open attribute table would open the file again, and then stay empty
+        try:
+            close_connections(layer)
+            layer.setDataSource("", record["name"], record["provider"])
+        finally:
+            layer.blockSignals(blocked)
+        records.append(record)
+    gc.collect()
+    return records
+
+
 def detach_locked_canvas_layers(target_paths: list[str]) -> list[dict[str, Any]]:
-    """Temporarily detaches open QGIS project layers backed by `target_paths` to prevent Windows `[WinError 32]`."""
-    target_keys = {norm_path_key(p) for p in target_paths if p}
-    if not target_keys or not is_main_qt_thread():
-        return []
-    detached: list[dict[str, Any]] = []
-    try:
-        from qgis.core import QgsProject
-        proj = QgsProject.instance()
-        if proj is None:
-            return []
-        stop_and_wait_canvas_rendering()
-        to_remove: list[str] = []
-        for lid, lyr in list(proj.mapLayers().items()):
-            src = str(lyr.source() or "")
-            base_file = src.split("|", 1)[0].strip()
-            if not base_file:
-                continue
-            if norm_path_key(base_file) in target_keys:
-                qml_xml = ""
-                try:
-                    from qgis.PyQt.QtXml import QDomDocument
-                    doc = QDomDocument("qgis")
-                    lyr.exportNamedStyle(doc)
-                    qml_xml = doc.toString()
-                except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 362)
-                detached.append({
-                    "name": lyr.name(),
-                    "source": src,
-                    "provider": lyr.providerType(),
-                    "is_raster": is_raster_layer(lyr),
-                    "qml_xml": qml_xml,
-                })
-                to_remove.append(lid)
-        for lid in to_remove:
-            proj.removeMapLayer(lid)
-        if to_remove:
-            gc.collect()
-    except Exception:
-        return []
-    return detached
+    """Releases every project layer that reads from `target_paths` (see `detach_layers`)."""
+    return detach_layers(layers_on_paths(target_paths)) if is_main_qt_thread() else []
 
 
-def reattach_canvas_layers(records: list[dict[str, Any]]) -> int:
-    """Reloads layers detached by `detach_locked_canvas_layers()` if their backing files still exist."""
-    restored = 0
-    if not records or not is_main_qt_thread():
-        return 0
-    try:
-        from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
-        from qgis.PyQt.QtXml import QDomDocument
-        proj = QgsProject.instance()
-        if proj is None:
-            return 0
-        for rec in records:
-            src = rec["source"]
-            base_file = src.split("|", 1)[0].strip()
-            if not os.path.exists(base_file):
-                continue
-            if rec.get("is_raster"):
-                lyr = QgsRasterLayer(src, rec["name"], rec["provider"] or "gdal")
-            else:
-                lyr = QgsVectorLayer(src, rec["name"], rec["provider"] or "ogr")
-            if lyr.isValid():
-                if rec.get("qml_xml"):
-                    try:
-                        doc = QDomDocument()
-                        doc.setContent(rec["qml_xml"])
-                        lyr.importNamedStyle(doc)
-                    except Exception:
-                        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 407)
-                add_layer_cartographic(proj, lyr)
-                restored += 1
-    except Exception:
-        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 411)
-    return restored
+def _relocated_source(record: dict[str, Any], new_path: str) -> str:
+    """The layer source with its file path exchanged; table name, filter and options stay."""
+    from qgis.core import QgsDataSourceUri, QgsProviderRegistry
+
+    source, provider = record["source"], record["provider"]
+    if source.lower().startswith("file:"):
+        from qgis.PyQt.QtCore import QUrl
+
+        url = bytes(QUrl.fromLocalFile(new_path).toEncoded()).decode("ascii")
+        return url + "".join(source.partition("?")[1:])
+    if provider == "spatialite":
+        uri = QgsDataSourceUri(source)
+        uri.setDatabase(new_path)
+        return uri.uri(False)
+    for slash in ("/", "\\"):
+        old_text = record["path"].replace("\\", "/").replace("/", slash)
+        hit = re.search(re.escape(old_text), source, re.IGNORECASE if IS_WINDOWS else 0)
+        if hit:
+            return source[:hit.start()] + new_path.replace("\\", "/").replace("/", slash) + source[hit.end():]
+    registry = QgsProviderRegistry.instance()
+    return registry.encodeUri(provider, {**registry.decodeUri(provider, source), "path": new_path})
+
+
+def reattach_canvas_layers(
+    records: list[dict[str, Any]],
+    moved: dict[str, str] | None = None,
+    same_content: bool = True,
+) -> list[str]:
+    """
+    Links released layers to their file again and returns the names of those that can be read. `moved` maps old
+    files or folders (full paths) to new ones. With `same_content=False` (the file was replaced) the CRS comes from
+    the new file.
+    """
+    names: list[str] = []
+    for record in records:
+        layer = record["layer"]
+        if not _is_qobj_alive(layer):
+            continue
+        source, real = record["source"], record["real_path"]
+        for old, new in (moved or {}).items():
+            if is_subpath(real, old):
+                tail = real[len(old.rstrip("\\/")):].lstrip("\\/")
+                source = _relocated_source(record, os.path.join(new, tail) if tail else new)
+        layer.setDataSource(source, record["name"], record["provider"])
+        if layer.isValid():
+            if same_content:
+                if layer.crs() != record["crs"]:
+                    layer.setCrs(record["crs"])
+                if record["selection"]:
+                    layer.selectByIds(record["selection"])
+            if record["editing"]:
+                layer.startEditing()
+            names.append(record["name"])
+        else:
+            layer.isValidChanged.emit()  # the release was silent, so the layer panel still shows the layer as available
+        layer.triggerRepaint()
+    return names
+
+
+def move_to_trash(path: str) -> bool:
+    """Moves a file or folder to the Recycle Bin (Trash). False when that is not possible; never deletes for good."""
+    from qgis.PyQt.QtCore import QFile
+
+    if not hasattr(QFile, "moveToTrash"):
+        return False  # Qt older than 5.15
+    result = QFile.moveToTrash(str(path))
+    return bool(result[0] if isinstance(result, tuple) else result)
 
 
 _BASEMAP_KEYWORDS: tuple[str, ...] = (
@@ -612,8 +696,8 @@ def is_basemap_layer(layer: Any) -> bool:
 def layer_cartographic_rank(layer: Any) -> int:
     """
     Returns top-to-bottom QGIS Layer Panel rank (which renders bottom-to-top on Map Canvas):
-      0 = Point / MultiPoint (Titik — top)
-      1 = Line / MultiLineString (Garis)
+      0 = Point / MultiPoint (top)
+      1 = Line / MultiLineString
       2 = Polygon / MultiPolygon (Polygon)
       3 = Analytical Raster / 3D Tiled Scene (Raster — DEM, Orthophoto, NDVI, thematic WMS)
       4 = Reference Basemap (XYZ Tiles / Vector Tiles — always below analytical rasters)
@@ -695,6 +779,9 @@ def add_layer_cartographic(project: Any, layer: Any, target_group: Any = None) -
         except TypeError:
             project.addMapLayer(layer)
             already_registered = True
+        from .unsaved_work import remember_own_result
+
+        remember_own_result(layer)
 
     root = project.layerTreeRoot() if hasattr(project, "layerTreeRoot") else None
     grp = target_group if target_group is not None else root
@@ -868,7 +955,7 @@ def sort_layer_tree_cartographic(group: Any = None, *, recursive: bool = True) -
                     if old_node in cur_ch:
                         grp.removeChildNode(old_node)
             gname = grp.name() if (hasattr(grp, "name") and grp.name()) else "root"
-            notes.append(f"Ordered Layer Panel ({gname}): Titik -> Garis -> Polygon -> Raster -> Basemap.")
+            notes.append(f"Ordered Layer Panel ({gname}): Point -> Line -> Polygon -> Raster -> Basemap.")
     return notes
 
 

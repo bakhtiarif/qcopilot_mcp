@@ -25,10 +25,12 @@ from typing import Any, Callable
 
 from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
 
+from .approval import Approval, approval_for
 from .compat import capture_qgis_net_config, exec_dialog, get_plugin_metadata, is_main_qt_thread, qt_enum, set_active_cancel_event
 from .output_guard import humanize_tool_call
-from .redaction import scrub_payload
+from .redaction import scrub_payload, scrub_secrets
 from .settings import SettingsStore
+from .path_guard import paths_outside_folders
 from .spatial_harness import build_post_execution_digest, preflight_check_tool_call
 from .tool_registry import ToolRegistry, ToolSpec, sanitize_schema, tool_error
 
@@ -44,15 +46,16 @@ MAX_TEXT_CHARS = 200_000
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
+# Claude Code cuts this text off after 4096 characters.
 MCP_INSTRUCTIONS = """Q-Copilot MCP operates the user's running QGIS desktop session (live project, layers, map canvas, Processing, layouts, connected folders and QGIS Browser connections).
-1. Start with `get_project_context`, then `get_layer_info` for the layers involved (geometry, CRS, extent, feature count, fields). When the user refers to "this layer", "the selected features", "here" or what is on screen, call `get_user_context` (active layer, selection, Map Canvas view). Ground every statement in tool results.
-2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server's spatial pre-flight harness may reject or auto-heal unsafe calls; read its `_error`, `suggestion` and `_auto_healed` fields and adapt.
+1. Start with `get_project_context`, then `get_layer_info` for the layers involved. When the user refers to "this layer", "the selected features", "here" or what is on screen, call `get_user_context` (active layer, selection, Map Canvas view). Ground every statement in tool results.
+2. Never run metric buffer/distance/area on a geographic CRS (EPSG:4326): reproject to a local UTM / equal-area CRS first (`prepare_clean_layer` or `run_processing`). The server may reject or auto-heal unsafe calls; read `_error`, `suggestion` and `_auto_healed` and adapt.
 3. Prefer the structured tools (`run_processing`, `manage_layer_tree`, `set_layer_style`, `spatial_aggregate_smart`, GeoQC, cartography, layout, export tools, `identify_at_point`, `measure`, `set_raster_style`, `manage_layer_style`). For open data (boundaries, DEM, land cover, population, earthquakes, weather, BIG Indonesia) call `open_data_catalog` then `load_open_dataset`, and cite the returned attribution. Use `run_pyqgis` only when no dedicated tool exists. Use `list_algorithms` / `get_algorithm_help` before unfamiliar Processing algorithms.
-4. Write/destructive tools may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the server is in Ask (read-only) mode. The Permission setting in the Q-Copilot MCP panel decides this: Ask = read-only, Careful = approve each change, Autopilot = no questions. `run_pyqgis` never runs code itself: it opens the code in the QGIS Python Console editor for the user to review and run, so ask the user to click Run Script and verify the result with the other tools before relying on it. Opening a plugin's menu or dialog (trigger_plugin_action) always asks the user for approval, even in Ask mode.
-5. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with the user before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
+4. Changes may open an approval dialog inside QGIS: the user must click Allow there. `USER_DENIED` means stop and ask the user; `READ_ONLY_MODE` means the Permission in the Q-Copilot MCP panel is Ask (read-only). Careful = the user approves each change; Autopilot = the user is asked only when unsaved work would be lost, a file lies outside the connected folders, or code would run. `BAD_ARGUMENT` means nothing was run: correct the call. Existing files, layouts, labels and classes are kept: pass overwrite=true or replace=true only when the user asked for it. `run_pyqgis` never runs code: it opens the code in the QGIS Python Console editor, so ask the user to review it and click Run Script, then verify the result with the other tools.
+5. Editing works like a person in QGIS: `edit_features`, `calculate_field` and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with the user before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work, also temporary layers: ask the user before passing discard_unsaved_changes=true.
 6. Workspace file tools only reach folders the user connected (Read-Only or Read & Write); database/OGC tools only reach QGIS Browser connections the user marked Active. If a tool says none are active, ask the user to enable one with the Folders / Data Connections buttons in the Q-Copilot MCP panel.
 7. After styling or layout changes, verify with `audit_cartography_and_quality` or `render_map` (returns a PNG image).
-8. GeoQC: decide by the audit `verdict` (PASS/FAIL), never by `quality_score` alone (one serious error in a large layer barely lowers the score). An enclosed gap may be a real polygon that was simply not loaded (outside the selected area or filtered out); check before calling it an error. Prefer `geoqc_repair_safely` mode 'safe' or 'intrinsic'; use 'coverage' only when the user wants overlaps/gaps fixed, keep the default thresholds unless the user asks, and report `flagged_for_human_review` items to the user.
+8. GeoQC: decide by the audit `verdict`, not `quality_score` (one serious error barely lowers it). PARTIAL is not a pass: say what was not checked (`partial_reasons`). An enclosed gap may be a polygon that was not loaded (outside the area or filtered out); check before calling it an error. Prefer `geoqc_repair_safely` mode 'safe' or 'intrinsic'; use 'coverage' only when the user wants overlaps/gaps fixed, keep the default thresholds unless asked, and report `warnings` and `flagged_for_human_review` items.
 9. Never guess administrative/place names from raw coordinates or tile codes; only report names present in attributes, file names, user text, or returned by `reverse_geocode`.
 10. Third-party QGIS plugins: call list_plugin_tools and use call_plugin_tool(tool, arguments). If a plugin has no tools, list_plugin_actions and trigger_plugin_action open its menu or dialog for the user, who continues there (always asks for approval, even in Ask mode). Plugins the user has not enabled are hidden: ask the user to enable them with the Plugins button in the Q-Copilot MCP panel."""
 
@@ -167,8 +170,9 @@ class McpBridge(QObject):
         spec = self._registry.get_tool(name)
         if spec is None or name in HIDDEN_FROM_MCP:
             return _to_mcp_result(tool_error(f"Unknown tool '{name}'. Call tools/list for valid names.", code="UNKNOWN_TOOL"))
-        # Internal control keys (`_prefetched`, `_capture_checkpoint`, ...) are never accepted from clients.
-        args = {k: v for k, v in (arguments or {}).items() if not str(k).startswith("_")}
+        args, error = spec.check(arguments)  # also drops internal keys such as `_prefetched`
+        if error is not None:
+            return _to_mcp_result(error)
 
         with self._call_lock:  # QGIS work is serialized: one MCP tool at a time
             try:
@@ -199,9 +203,8 @@ class McpBridge(QObject):
     def _prepare_on_main(self, session_id: str, spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
         name = spec.name
         mode = self._settings.permission_mode
-        danger = spec.effective_danger(args)
 
-        if mode == "ask" and danger != "read":
+        if mode == "ask" and spec.effective_danger(args) != "read":
             self._log(f"Refused {name} (server is in Ask / read-only mode)", "warning")
             return tool_error(
                 f"Tool `{name}` changes data, but Q-Copilot MCP is in Ask (read-only) mode.",
@@ -233,14 +236,13 @@ class McpBridge(QObject):
 
         with self._state_lock:
             approved = self._approved.setdefault(session_id, set())
-        key = spec.approval_name(args)  # None: broken approval key, never session-approvable
-        if needs_user_approval(danger, mode, key, spec.always_confirm, approved):
-            decision = self._ask_approval(name, args, danger,
-                                          allow_session=not spec.always_confirm and key is not None)
-            if decision == "allow_session":
-                if key is not None:
-                    with self._state_lock:
-                        approved.add(key)
+        question = approval_for(spec, args, mode, approved, notices=spec.collect_notices(args),
+                                outside_paths=paths_outside_folders(name, args, self._settings))
+        if question is not None:
+            decision = self._ask_approval(name, args, question)
+            if decision == "allow_session" and question.session_key:
+                with self._state_lock:
+                    approved.add(question.session_key)
             elif decision != "allow_once":
                 self._log(f"User denied {name}", "warning")
                 return tool_error(
@@ -255,7 +257,7 @@ class McpBridge(QObject):
         return out
 
     def _execute_on_main(self, name: str, args: dict[str, Any], cancel_ev: threading.Event) -> dict[str, Any]:
-        self._log(f"▶ {humanize_tool_call(name, args, lang='en')}")
+        self._log(f"▶ {humanize_tool_call(name, args)}")
         t0 = time.monotonic()
         set_active_cancel_event(cancel_ev)
         try:
@@ -291,7 +293,7 @@ class McpBridge(QObject):
             _LOG.debug("MCP prefetch skipped for %s: %s", name, exc)
             return None
 
-    def _ask_approval(self, name: str, args: dict[str, Any], danger: str, *, allow_session: bool = True) -> str:
+    def _ask_approval(self, name: str, args: dict[str, Any], question: Approval) -> str:
         from qgis.PyQt.QtWidgets import QMessageBox
 
         parent = None
@@ -303,19 +305,24 @@ class McpBridge(QObject):
         box.setWindowTitle("Q-Copilot MCP — External agent request")
         warn_icon = qt_enum(QMessageBox, "Icon.Warning", "Warning")
         info_icon = qt_enum(QMessageBox, "Icon.Question", "Question")
-        box.setIcon(warn_icon if danger == "destructive" else info_icon)
+        box.setIcon(warn_icon if question.danger == "destructive" or question.notices else info_icon)
         box.setText(
-            f"An external MCP agent wants to run <b>{name}</b> ({danger}).<br><br>"
-            f"{_html_escape(humanize_tool_call(name, args, lang='en'))}"
+            f"An external MCP agent wants to run <b>{name}</b> ({question.danger}).<br><br>"
+            f"{_html_escape(humanize_tool_call(name, args))}"
             + (f"<br><br><b>Purpose:</b> {_html_escape(str(args.get('purpose') or ''))}"
                f"<pre style='font-size:11px;'>{_html_escape(str(args.get('code') or '')[:2500])}</pre>"
                if name == "run_pyqgis" else "")
+            + _notices_html(question.notices)
+            + _outside_paths_html(question.outside_paths)
         )
+        if question.session_key:
+            box.setInformativeText(f"“Allow for this session” only covers {_html_escape(question.session_scope)}. "
+                                   "Calls that delete or overwrite something are asked every time.")
         box.setDetailedText(json.dumps(scrub_payload(args), ensure_ascii=False, indent=2, default=str)[:8000])
         accept_role = qt_enum(QMessageBox, "ButtonRole.AcceptRole", "AcceptRole")
         reject_role = qt_enum(QMessageBox, "ButtonRole.RejectRole", "RejectRole")
         btn_once = box.addButton("Allow once", accept_role)
-        btn_session = box.addButton("Allow for this session", accept_role) if allow_session else None
+        btn_session = box.addButton("Allow for this session", accept_role) if question.session_key else None
         btn_deny = box.addButton("Deny", reject_role)
         box.setDefaultButton(btn_deny)
         box.setEscapeButton(btn_deny)
@@ -329,7 +336,7 @@ class McpBridge(QObject):
         clicked = box.clickedButton()
         if clicked is btn_once:
             return "allow_once"
-        if clicked is btn_session:
+        if clicked is not None and clicked is btn_session:
             return "allow_session"
         return "deny"
 
@@ -371,19 +378,16 @@ class McpBridge(QObject):
         return tools
 
 
-def needs_user_approval(
-    danger: str,
-    mode: str,
-    tool_name: str | None,
-    always_confirm: bool,
-    session_approved: set[str] | frozenset[str],
-) -> bool:
-    """`tool_name` None (no usable approval key) is never found in the session set."""
-    if always_confirm:
-        return tool_name is None or tool_name not in session_approved
-    if danger == "read" or mode == "autopilot":
-        return False
-    return tool_name is None or tool_name not in session_approved
+def _notices_html(notices: tuple[str, ...]) -> str:
+    return "".join(f"<p style='white-space: pre-wrap;'><b>Please check:</b> {_html_escape(scrub_secrets(text)[:2000])}</p>" for text in notices)
+
+
+def _outside_paths_html(paths: tuple[str, ...]) -> str:
+    if not paths:
+        return ""
+    shown = "<br>".join(_html_escape(scrub_secrets(p)[:200]) for p in paths[:5])
+    more = f"<br>and {len(paths) - 5} more" if len(paths) > 5 else ""
+    return f"<br><br><b>Outside your Connected Folders:</b><br>{shown}{more}"
 
 
 def extract_images(value: Any, images_out: list[str], max_images: int = 3) -> Any:

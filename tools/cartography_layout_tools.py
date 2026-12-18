@@ -7,74 +7,213 @@ Automated Print Layout Composer, and 3D Tiles Tools for Q-Copilot MCP.
 from __future__ import annotations
 
 import base64
+import os
+import re
 from typing import Any
 
-from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize
+from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize, Qt
 from qgis.PyQt.QtGui import QColor, QImage
 
-from ..core.compat import add_layer_cartographic, qgis_layout_mm_unit, qt_enum, stop_and_wait_canvas_rendering
+from ..core.compat import add_layer_cartographic, is_vector_layer, qgis_layout_mm_unit, qt_enum, render_unit, stop_and_wait_canvas_rendering
 from ..core.connected_folders import resolve_in_connected_folders
+from ..core.safe_export import export_tool, write_new_files
 from ..core.spatial_harness import resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
+
+
+_NEEDS_REPLACE = "Ask the user, then pass replace=true to replace it."
+
+
+def _colors(args: dict[str, Any], *names: str) -> tuple[dict[str, QColor], dict[str, Any] | None]:
+    """({argument: colour} of the colours that were given, error or None)."""
+    from qgis.core import QgsSymbolLayerUtils
+
+    colors = {}
+    for name in names:
+        text = str(args.get(name) or "").strip()
+        if not text:
+            continue
+        with_alpha = re.fullmatch(r"#[0-9A-Fa-f]{8}", text)  # #AARRGGBB, which parseColor reads as #RRGGBBAA
+        color = QColor(text) if with_alpha else QgsSymbolLayerUtils.parseColor(text)
+        if not color.isValid():
+            return {}, tool_error(f"`{name}` is not a colour: '{text}'. Nothing was changed.", code="BAD_COLOR",
+                                  suggestion="Use a hex colour such as '#2563eb'.")
+        colors[name] = color
+    return colors, None
+
+
+def _symbol_parts(symbol: Any, name: str) -> list[tuple[Any, str]]:
+    """(object, property) pairs behind a setting of `set_layer_style`; empty when this symbol does not have it."""
+    from qgis.core import QgsLineSymbol, QgsLineSymbolLayer, QgsMarkerSymbol
+
+    if name == "size":
+        return [(symbol, "Size")] if isinstance(symbol, QgsMarkerSymbol) else []
+    if isinstance(symbol, QgsLineSymbol):
+        return {"color": [(symbol, "Color")], "line_width": [(symbol, "Width")]}.get(name, [])
+    layers = symbol.symbolLayers()
+    lines = [sl for sl in layers if isinstance(sl, QgsLineSymbolLayer)]  # an outline drawn as a layer of its own
+    others = [sl for sl in layers if not isinstance(sl, QgsLineSymbolLayer)]
+    if name == "color":
+        return [(sl, "Color") for sl in others or lines if not sl.isLocked()]
+    line, stroke = ("Color", "StrokeColor") if name == "outline_color" else ("Width", "StrokeWidth")
+    return [(sl, line) for sl in lines] + [(sl, stroke) for sl in others if hasattr(sl, "setStrokeWidth")]
+
+
+def _symbol_values(symbol: Any, name: str) -> tuple[Any, ...]:
+    values = [getattr(part, prop[0].lower() + prop[1:])() for part, prop in _symbol_parts(symbol, name)]
+    return tuple(v.rgba() if isinstance(v, QColor) else v for v in values)
+
+
+def _change_symbol(symbol: Any, name: str, value: Any) -> None:
+    for part, prop in _symbol_parts(symbol, name):
+        getattr(part, f"set{prop}")(value)
+        if prop.endswith(("Size", "Width")):
+            getattr(part, f"set{prop}Unit")(render_unit("Millimeters"))
+        if prop.startswith("Stroke") and hasattr(part, "strokeStyle") and part.strokeStyle() == qt_enum(Qt, "PenStyle.NoPen", "NoPen"):
+            part.setStrokeStyle(qt_enum(Qt, "PenStyle.SolidLine", "SolidLine"))
+
+
+def _restyle(layer: Any, wanted: dict[str, Any], replace: bool) -> dict[str, Any] | None:
+    """
+    Changes only the `wanted` settings of the layer's own symbols. Classes that look different from each other, or a
+    renderer without symbols such as a heatmap, only give way to one symbol with `replace`. Returns an error or None.
+    """
+    from qgis.core import QgsRenderContext, QgsSingleSymbolRenderer, QgsSymbol
+
+    renderer = layer.renderer().clone() if layer.renderer() is not None else None
+    symbols = renderer.symbols(QgsRenderContext()) if renderer is not None else []
+    sample = symbols[0] if symbols else QgsSymbol.defaultSymbol(layer.geometryType())
+    if sample is None:
+        return tool_error(f"'{layer.name()}' has no geometry, so it has no symbols.", code="NO_GEOMETRY")
+    if not any(_symbol_parts(sample, name) for name in wanted):
+        return tool_error(f"{', '.join(wanted)} does not apply to the symbols of '{layer.name()}'. Nothing was changed.", code="BAD_ARGUMENT",
+                          suggestion="`size` is for points, `line_width` for lines and outlines, `outline_color` for points and polygons.")
+    differ = [name for name in wanted if len({_symbol_values(s, name) for s in symbols}) > 1]
+    if replace and (not symbols or renderer.type() != "singleSymbol"):
+        renderer = QgsSingleSymbolRenderer(sample.clone())
+        symbols = [renderer.symbol()]
+    elif differ or not symbols:
+        why = f"its symbols do not all have the same {' and '.join(differ)}" if differ else "it is not drawn with symbols"
+        return tool_error(f"'{layer.name()}' keeps its '{renderer.type()}' symbology, because {why}. Nothing was changed.",
+                          code="NEEDS_REPLACE", suggestion=f"{_NEEDS_REPLACE} Then the whole layer gets one symbol.")
+    for symbol in symbols:
+        for name, value in wanted.items():
+            _change_symbol(symbol, name, value)
+    layer.setRenderer(renderer)
+    return None
 
 
 def _set_layer_style(args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsSingleSymbolRenderer, QgsSymbol
+    from qgis.core import QgsRenderContext
 
     lyr = resolve_qgis_layer(str(args.get("layer") or ""))
     if lyr is None:
-        return tool_error("Layer not found.")
-    if "opacity" in args and hasattr(lyr, "setOpacity"):
-        lyr.setOpacity(max(0.0, min(1.0, float(args["opacity"]))))
-
-    if hasattr(lyr, "geometryType"):
-        sym = QgsSymbol.defaultSymbol(lyr.geometryType())
-        if args.get("color"):
-            sym.setColor(QColor(str(args["color"])))
-        if args.get("size") is not None and hasattr(sym, "setSize"):
-            sym.setSize(float(args["size"]))
-        if args.get("line_width") is not None and hasattr(sym, "setWidth"):
-            sym.setWidth(float(args["line_width"]))
-        if args.get("outline_color") and sym.symbolLayerCount() > 0:
-            sl = sym.symbolLayer(0)
-            if hasattr(sl, "setStrokeColor"):
-                sl.setStrokeColor(QColor(str(args["outline_color"])))
-        lyr.setRenderer(QgsSingleSymbolRenderer(sym))
+        return tool_error("Layer not found.", code="LAYER_NOT_FOUND")
+    wanted, err = _colors(args, "color", "outline_color")
+    if err:
+        return err
+    wanted.update({name: args[name] for name in ("size", "line_width") if args.get(name) is not None})
+    opacity = args.get("opacity")
+    if not wanted and opacity is None:
+        return tool_error("Nothing to change: give color, outline_color, size, line_width or opacity.", code="BAD_ARGUMENT")
+    notes = []
+    if wanted:
+        if not is_vector_layer(lyr):
+            return tool_error(f"'{lyr.name()}' is not a vector layer; here only its `opacity` can be set.", code="NOT_A_VECTOR_LAYER",
+                              suggestion="Use `set_raster_style` for a raster layer.")
+        err = _restyle(lyr, wanted, arg_flag(args, "replace"))
+        if err:
+            return err
+        symbols = lyr.renderer().symbols(QgsRenderContext())
+        unused = [name for name in wanted if not _symbol_parts(symbols[0], name)]
+        if unused:
+            notes.append(f"Not used, because it does not apply to this layer: {', '.join(unused)}.")
+        if any(symbol.hasDataDefinedProperties() for symbol in symbols):
+            notes.append("Some settings of the symbols are data-defined; these override the new values.")
+    if opacity is not None:
+        lyr.setOpacity(opacity)
     lyr.triggerRepaint()
-    return {"status": "ok", "layer": lyr.name()}
+    return {"status": "ok", "layer": lyr.name(), **({"note": " ".join(notes)} if notes else {})}
+
+
+def _new_labels() -> Any:
+    """Settings of a layer's first labels: dark text with a white halo, readable on any map."""
+    from qgis.core import QgsPalLayerSettings, QgsTextBufferSettings, QgsTextFormat
+
+    halo = QgsTextBufferSettings()
+    halo.setEnabled(True)
+    halo.setSize(1)
+    halo.setColor(QColor("#ffffff"))
+    text = QgsTextFormat()
+    text.setSize(9)
+    text.setColor(QColor("#111827"))
+    text.setBuffer(halo)
+    settings = QgsPalLayerSettings()
+    settings.setFormat(text)
+    return settings
+
+
+def _label_source(layer: Any, text: str) -> tuple[str, bool, dict[str, Any] | None]:
+    """(field name or expression, is it an expression, error or None)"""
+    from qgis.core import QgsExpression, QgsFeatureRequest
+
+    fields = layer.fields()
+    index = fields.lookupField(text)
+    if index >= 0:
+        return fields.at(index).name(), False, None
+    expression = QgsExpression(text)
+    unknown = [c for c in expression.referencedColumns() if c != QgsFeatureRequest.ALL_ATTRIBUTES and fields.lookupField(c) < 0]
+    if expression.hasParserError() or unknown:
+        why = f"the layer has no field {', '.join(repr(c) for c in unknown)}" if unknown else expression.parserErrorString().strip()
+        return "", False, tool_error(f"'{text}' is not a field or a valid expression of '{layer.name()}': {why}. Nothing was changed. "
+                                     f"Fields: {', '.join(fields.names()[:60])}.", code="BAD_EXPRESSION")
+    return text, True, None
 
 
 def _set_layer_labels(args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsPalLayerSettings, QgsTextBufferSettings, QgsTextFormat, QgsVectorLayerSimpleLabeling
+    from qgis.core import QgsVectorLayerSimpleLabeling
 
     lyr = resolve_qgis_layer(str(args.get("layer") or ""))
-    if lyr is None or not hasattr(lyr, "setLabeling"):
-        return tool_error("Vector layer not found.")
-    if not bool(args.get("enabled", True)):
-        lyr.setLabelsEnabled(False)
-        lyr.triggerRepaint()
-        return {"status": "ok", "layer": lyr.name(), "labels_enabled": False}
-
-    expr = str(args.get("field_or_expression") or "").strip()
-    ps = QgsPalLayerSettings()
-    ps.fieldName = expr
-    ps.isExpression = any(ch in expr for ch in ("(", "+", "||", "$", " "))
-    ps.enabled = True
-
-    tf = QgsTextFormat()
-    tf.setSize(float(args.get("font_size") or 9.0))
-    tf.setColor(QColor(str(args.get("color") or "#111827")))
-    buf = QgsTextBufferSettings()
-    buf.setEnabled(bool(args.get("halo", True)))
-    buf.setSize(float(args.get("halo_size") or 1.0))
-    buf.setColor(QColor(str(args.get("halo_color") or "#ffffff")))
-    tf.setBuffer(buf)
-    ps.setFormat(tf)
-
-    lyr.setLabeling(QgsVectorLayerSimpleLabeling(ps))
-    lyr.setLabelsEnabled(True)
+    if lyr is None or not is_vector_layer(lyr):
+        return tool_error("Vector layer not found.", code="LAYER_NOT_FOUND")
+    enabled = arg_flag(args, "enabled", True)
+    colors, err = _colors(args, "color", "halo_color")
+    if err:
+        return err
+    given = {k: args[k] for k in ("field_or_expression", "font_size", "halo", "halo_size") if args.get(k) not in (None, "")}
+    current = lyr.labeling()
+    if enabled and (given or colors or current is None):
+        simple = current is not None and current.type() == "simple"
+        if current is not None and not simple and not arg_flag(args, "replace"):
+            return tool_error(f"'{lyr.name()}' has {current.type()} labels with settings of their own. Nothing was changed.",
+                              code="NEEDS_REPLACE", suggestion=_NEEDS_REPLACE)
+        settings = current.settings() if simple else _new_labels()
+        if "field_or_expression" in given:
+            settings.fieldName, settings.isExpression, err = _label_source(lyr, given["field_or_expression"].strip())
+            if err:
+                return err
+        elif not settings.fieldName:
+            return tool_error("`field_or_expression` is needed: the layer has no labels yet.", code="BAD_ARGUMENT")
+        text = settings.format()
+        halo = text.buffer()
+        if "font_size" in given:
+            text.setSize(given["font_size"])
+            text.setSizeUnit(render_unit("Points"))
+        if "color" in colors:
+            text.setColor(colors["color"])
+        if "halo" in given or "halo_size" in given or "halo_color" in colors:
+            halo.setEnabled(given.get("halo", True))
+        if "halo_size" in given:
+            halo.setSize(given["halo_size"])
+            halo.setSizeUnit(render_unit("Millimeters"))
+        if "halo_color" in colors:
+            halo.setColor(colors["halo_color"])
+        text.setBuffer(halo)
+        settings.setFormat(text)
+        lyr.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+    lyr.setLabelsEnabled(enabled)
     lyr.triggerRepaint()
-    return {"status": "ok", "layer": lyr.name(), "labels_enabled": True}
+    return {"status": "ok", "layer": lyr.name(), "labels_enabled": enabled}
 
 
 def _qimage_to_base64_png(image: QImage) -> str:
@@ -164,23 +303,22 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
 
     proj = QgsProject.instance()
     mgr = proj.layoutManager()
-    name = str(args.get("name") or "Q-Copilot MCP Map").strip()
-    iface_chk = getattr(qgis.utils, "iface", None)
+    iface = getattr(qgis.utils, "iface", None)
+    name = wanted = str(args.get("name") or "").strip() or "Q-Copilot MCP Map"
     existing = mgr.layoutByName(name)
-    if existing is not None:
-        is_open_in_designer = False
-        if iface_chk is not None and hasattr(iface_chk, "openLayoutDesigners"):
-            is_open_in_designer = any(
-                getattr(d, "layout", lambda: None)() == existing
-                for d in (iface_chk.openLayoutDesigners() or [])
-            )
-        if is_open_in_designer:
-            suffix = 2
-            while mgr.layoutByName(f"{name} ({suffix})") is not None:
-                suffix += 1
-            name = f"{name} ({suffix})"
-        else:
-            mgr.removeLayout(existing)
+    replace = existing is not None and arg_flag(args, "replace")
+    if replace:
+        if not isinstance(existing, QgsPrintLayout):
+            return tool_error(f"'{name}' is a report, not a print layout. Nothing was changed.", code="NOT_A_PRINT_LAYOUT",
+                              suggestion="Use another name.")
+        if iface is not None and any(window.layout() == existing for window in iface.openLayoutDesigners()):
+            return tool_error(f"The layout '{name}' is open in a Layout window. Nothing was changed.", code="LAYOUT_OPEN",
+                              suggestion="Ask the user to close that window, or use another name.")
+    elif existing is not None:
+        number = 2
+        while mgr.layoutByName(f"{wanted} ({number})") is not None:
+            number += 1
+        name = f"{wanted} ({number})"
 
     layout = QgsPrintLayout(proj)
     layout.initializeDefaults()
@@ -215,7 +353,6 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
     map_item.attemptResize(QgsLayoutSize(map_w, map_h, mm_unit))
     map_item.setFrameEnabled(True)
 
-    iface = getattr(qgis.utils, "iface", None)
     if iface is not None and iface.mapCanvas() is not None:
         map_item.zoomToExtent(iface.mapCanvas().extent())
     else:
@@ -244,10 +381,19 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
         sb.attemptMove(QgsLayoutPoint(14, 18 + map_h - 12, mm_unit))
         layout.addLayoutItem(sb)
 
+    if replace:
+        mgr.removeLayout(existing)  # only now that the new one is complete
     mgr.addLayout(layout)
-    return {"status": "ok", "layout_name": name, "paper_size": paper, "orientation": orientation}
+    out = {"status": "ok", "layout_name": name, "paper_size": paper, "orientation": orientation}
+    if name != wanted:
+        out["note"] = f"The existing layout '{wanted}' was kept; the new one is '{name}'."
+    return out
 
 
+_LAYOUT_FILES = (".pdf", ".svg", ".png", ".jpg", ".jpeg", ".tif", ".tiff")
+
+
+@export_tool
 def _export_layout(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsLayoutExporter, QgsProject
 
@@ -261,23 +407,26 @@ def _export_layout(args: dict[str, Any]) -> dict[str, Any]:
     if err:
         return tool_error(err, code="FOLDER_PERMISSION_DENIED")
 
-    exporter = QgsLayoutExporter(layout)
     ext = os.path.splitext(out_p)[1].lower()
-    if ext == ".pdf":
-        pdf_s = QgsLayoutExporter.PdfExportSettings()
-        pdf_s.dpi = int(args.get("dpi") or 300)
-        rc = exporter.exportToPdf(out_p, pdf_s)
-    elif ext == ".svg":
-        svg_s = QgsLayoutExporter.SvgExportSettings()
-        rc = exporter.exportToSvg(out_p, svg_s)
-    else:
-        img_s = QgsLayoutExporter.ImageExportSettings()
-        img_s.dpi = int(args.get("dpi") or 200)
-        rc = exporter.exportToImage(out_p, img_s)
+    if ext not in _LAYOUT_FILES:
+        return tool_error(f"A layout cannot be exported as '{ext or os.path.basename(out_p)}'. Use one of: {', '.join(_LAYOUT_FILES)}.",
+                          code="UNSUPPORTED_FORMAT")
 
-    if rc != QgsLayoutExporter.ExportResult.Success:
-        return tool_error(f"Layout export returned error code {rc}.")
-    return {"status": "ok", "layout_name": lname, "output_path": out_p}
+    def save(path: str) -> str:
+        exporter = QgsLayoutExporter(layout)
+        if ext == ".pdf":
+            pdf_s = QgsLayoutExporter.PdfExportSettings()
+            pdf_s.dpi = int(args.get("dpi") or 300)
+            rc = exporter.exportToPdf(path, pdf_s)
+        elif ext == ".svg":
+            rc = exporter.exportToSvg(path, QgsLayoutExporter.SvgExportSettings())
+        else:
+            img_s = QgsLayoutExporter.ImageExportSettings()
+            img_s.dpi = int(args.get("dpi") or 200)
+            rc = exporter.exportToImage(path, img_s)
+        return "" if rc == QgsLayoutExporter.ExportResult.Success else f"QGIS layout error {int(rc)}"
+
+    return {"status": "ok", "layout_name": lname, "output_path": out_p, "files_written": write_new_files(out_p, save, arg_flag(args, "overwrite"))}
 
 
 def _configure_3d_tiles(args: dict[str, Any]) -> dict[str, Any]:
@@ -297,24 +446,23 @@ def _configure_3d_tiles(args: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "layer_name": lyr.name(), "layer_id": lyr.id()}
 
 
-import os
-
-
 def register_cartography_layout_tools(registry: ToolRegistry) -> None:
     registry.register(ToolSpec(
         name="set_layer_style",
         category="cartography",
         danger="write",
-        description="Apply single-symbol styling (fill/stroke color, point size, line width, opacity) to a layer. For data-driven thematic choropleths, prefer `apply_cartographic_theme`.",
+        dynamic_danger=overwrite_danger,
+        description="Change the color, outline, point size, line width or opacity of a layer. Only the given settings change; classes and other symbol settings stay. For data-driven thematic choropleths, prefer `apply_cartographic_theme`.",
         parameters={
             "type": "object",
             "properties": {
                 "layer": {"type": "string", "description": "Layer name or ID."},
                 "color": {"type": "string", "description": "Hex color (e.g. '#2563eb')."},
-                "outline_color": {"type": "string", "description": "Outline hex color."},
-                "size": {"type": "number", "description": "Point marker size in mm."},
-                "line_width": {"type": "number", "description": "Line width in mm."},
+                "outline_color": {"type": "string", "description": "Outline hex color of points or polygons."},
+                "size": {"type": "number", "minimum": 0, "description": "Point marker size in mm."},
+                "line_width": {"type": "number", "minimum": 0, "description": "Width of lines, or of the outline of points and polygons, in mm."},
                 "opacity": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Layer opacity (0..1)."},
+                "replace": {"type": "boolean", "description": "Replace categorized, graduated, rule-based or heatmap symbology with one symbol (default false). Only when the user asked for it."},
             },
             "required": ["layer"],
         },
@@ -324,18 +472,20 @@ def register_cartography_layout_tools(registry: ToolRegistry) -> None:
         name="set_layer_labels",
         category="cartography",
         danger="write",
-        description="Configure legible halo-buffered map labels on a vector layer from a field name or QGIS expression.",
+        dynamic_danger=overwrite_danger,
+        description="Configure legible halo-buffered map labels on a vector layer from a field name or QGIS expression. Existing labels keep every setting that is not given.",
         parameters={
             "type": "object",
             "properties": {
                 "layer": {"type": "string", "description": "Vector layer name or ID."},
-                "field_or_expression": {"type": "string", "description": "Field name or QGIS label expression."},
+                "field_or_expression": {"type": "string", "description": "Field name or QGIS label expression (needed for the first labels of a layer)."},
                 "enabled": {"type": "boolean", "description": "Enable or disable labels (default true)."},
-                "font_size": {"type": "number", "description": "Font size in points (default 9)."},
+                "font_size": {"type": "number", "minimum": 0, "description": "Font size in points (default 9)."},
                 "color": {"type": "string", "description": "Text hex color (default '#111827')."},
                 "halo": {"type": "boolean", "description": "Draw contrast halo buffer (default true)."},
-                "halo_size": {"type": "number", "description": "Halo width in mm (default 1.0)."},
+                "halo_size": {"type": "number", "minimum": 0, "description": "Halo width in mm (default 1.0)."},
                 "halo_color": {"type": "string", "description": "Halo hex color (default '#ffffff')."},
+                "replace": {"type": "boolean", "description": "Replace rule-based labels with simple ones (default false). Only when the user asked for it."},
             },
             "required": ["layer"],
         },
@@ -368,15 +518,18 @@ def register_cartography_layout_tools(registry: ToolRegistry) -> None:
         name="create_print_layout",
         category="cartography",
         danger="write",
+        dynamic_danger=overwrite_danger,
         description="Create a publication-ready QGIS Print Layout (A4/A3 portrait or landscape) with title, framed map canvas, auto-linked legend, and scale bar.",
         parameters={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Layout name."},
+                "name": {"type": "string", "description": "Layout name. When it exists, the new layout gets a number behind its name."},
+                "replace": {"type": "boolean", "description": "Replace the existing layout of this name (default false). Only when the user asked for it."},
                 "title": {"type": "string", "description": "Map title displayed on the page."},
                 "paper_size": {"type": "string", "enum": ["A4", "A3", "LETTER"], "description": "Paper size (default 'A4')."},
                 "orientation": {"type": "string", "enum": ["landscape", "portrait"], "description": "Page orientation (default 'landscape')."},
                 "include_legend": {"type": "boolean", "description": "Include linked map legend (default true)."},
+                "legend_title": {"type": "string", "description": "Legend heading (default 'Legend')."},
                 "include_scalebar": {"type": "boolean", "description": "Include linked scale bar (default true)."},
             },
             "required": ["name"],
@@ -387,6 +540,7 @@ def register_cartography_layout_tools(registry: ToolRegistry) -> None:
         name="export_layout",
         category="cartography",
         danger="write",
+        dynamic_danger=overwrite_danger,
         description="Export a QGIS Print Layout to PDF, PNG, or SVG inside a Read & Write Connected Folder.",
         parameters={
             "type": "object",
@@ -394,6 +548,7 @@ def register_cartography_layout_tools(registry: ToolRegistry) -> None:
                 "layout_name": {"type": "string", "description": "Print Layout name."},
                 "output_path": {"type": "string", "description": "Output .pdf/.png/.svg path inside a Read & Write Connected Folder."},
                 "dpi": {"type": "integer", "minimum": 72, "maximum": 600, "description": "Export DPI (default 300 for PDF, 200 for PNG)."},
+                "overwrite": {"type": "boolean", "description": "Replace an existing file (default false). Only when the user asked for it."},
             },
             "required": ["layout_name", "output_path"],
         },

@@ -12,13 +12,15 @@ QGIS Desktop tools that close the remaining gaps with what a person can do in QG
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from ..core.compat import clean_attr_value, is_raster_layer, is_vector_layer, make_coord_transform, qt_enum
 from ..core.connected_folders import resolve_in_connected_folders
+from ..core.safe_export import export_tool, write_new_files
 from ..core.settings import SettingsStore
 from ..core.spatial_harness import resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
 from .editing_tools import _canvas, _iface, _parse_crs, _project, _refresh, _target_layer
 
 
@@ -144,7 +146,7 @@ def _measure(args: dict[str, Any]) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------------------------- raster symbology
 
-def _ramp(name: str, invert: bool) -> tuple[Any, dict[str, Any] | None]:
+def _ramp(name: str) -> tuple[Any, dict[str, Any] | None]:
     from qgis.core import QgsStyle
 
     style = QgsStyle.defaultStyle()
@@ -152,10 +154,7 @@ def _ramp(name: str, invert: bool) -> tuple[Any, dict[str, Any] | None]:
     match = next((n for n in names if n.lower() == name.lower()), None)
     if match is None:
         return None, tool_error(f"Color ramp '{name}' not found.", code="BAD_ARGUMENT", available=names[:80])
-    ramp = style.colorRamp(match)
-    if invert:
-        ramp.invert()
-    return ramp, None
+    return style.colorRamp(match), None
 
 
 def _band_min_max(prov: Any, band: int, args: dict[str, Any]) -> tuple[float, float]:
@@ -178,6 +177,43 @@ def _stretch(prov: Any, band: int, lo: float, hi: float) -> Any:
     return ce
 
 
+_RASTER_KINDS = {"singlebandpseudocolor": "singleband_pseudocolor", "singlebandgray": "singleband_gray",
+                 "multibandcolor": "multiband_color", "hillshade": "hillshade"}
+# The arguments that only one renderer uses
+_KIND_OF_ARGUMENT = {
+    **dict.fromkeys(("color_ramp", "invert", "classification", "classes"), "singleband_pseudocolor"),
+    **dict.fromkeys(("red_band", "green_band", "blue_band"), "multiband_color"),
+    **dict.fromkeys(("azimuth", "altitude", "z_factor"), "hillshade"),
+}
+
+
+def _current_raster_style(renderer: Any) -> dict[str, Any]:
+    """The style of the layer as arguments of `set_raster_style`, so that a call changes only what it names."""
+    kind = _RASTER_KINDS.get(renderer.type()) if renderer is not None else None
+    if kind is None:
+        return {}
+    if kind == "multiband_color":
+        bands = {"red_band": renderer.redBand(), "green_band": renderer.greenBand(), "blue_band": renderer.blueBand()}
+        return {"renderer": kind, **{k: b for k, b in bands.items() if b > 0}}
+    style = {"renderer": kind, "band": renderer.usesBands()[0]}
+    stretch = (math.nan, math.nan)
+    if kind == "hillshade":
+        style.update(azimuth=renderer.azimuth(), altitude=renderer.altitude(), z_factor=renderer.zFactor())
+    elif kind == "singleband_pseudocolor":
+        stretch = renderer.classificationMin(), renderer.classificationMax()
+        shader = renderer.shader()
+        ramp = shader.rasterShaderFunction().sourceColorRamp() if shader is not None else None
+        if ramp is not None:
+            style["ramp"] = ramp.clone()
+    elif renderer.contrastEnhancement() is not None:
+        contrast = renderer.contrastEnhancement()
+        if contrast.contrastEnhancementAlgorithm() != qt_enum(type(contrast), "ContrastEnhancementAlgorithm.NoEnhancement", "NoEnhancement"):
+            stretch = contrast.minimumValue(), contrast.maximumValue()
+    if all(math.isfinite(v) for v in stretch):
+        style["min"], style["max"] = stretch
+    return style
+
+
 def _set_raster_style(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import (
         Qgis,
@@ -195,26 +231,44 @@ def _set_raster_style(args: dict[str, Any]) -> dict[str, Any]:
         return err
     if not is_raster_layer(lyr):
         return tool_error(f"'{lyr.name()}' is not a raster layer; use set_layer_style or apply_cartographic_theme.", code="NOT_A_RASTER_LAYER")
+    opacity = args.get("opacity")
+    given = {k: v for k, v in args.items() if k not in ("layer", "opacity") and v not in (None, "")}
+    if not given:
+        if opacity is None:
+            return tool_error("Nothing to change: give renderer, color_ramp, band, min, max or opacity.", code="BAD_ARGUMENT")
+        lyr.setOpacity(opacity)
+        _refresh(lyr)
+        return {"status": "ok", "layer": lyr.name(), "opacity": opacity}
+    now = _current_raster_style(lyr.renderer())
+    kind = given.get("renderer") or next((_KIND_OF_ARGUMENT[k] for k in given if k in _KIND_OF_ARGUMENT), None)
+    if kind is None and "renderer" in now and ("band" in now or "band" not in given):
+        kind = now["renderer"]
+    kind = kind or "singleband_pseudocolor"
+    if now.get("renderer") != kind or given.get("band", now.get("band")) != now.get("band"):
+        now = {"band": now["band"]} if "band" in now else {}
+    args = {**now, **given}
     prov = lyr.dataProvider()
-    kind = str(args.get("renderer") or "singleband_pseudocolor").strip().lower()
-    band = int(args.get("band") or 1)
+    band = args.get("band", 1)
     if not 1 <= band <= lyr.bandCount():
         return tool_error(f"Band {band} does not exist (the layer has {lyr.bandCount()} bands).", code="BAD_ARGUMENT")
     info: dict[str, Any] = {}
 
     if kind == "singleband_pseudocolor":
-        ramp, err = _ramp(str(args.get("color_ramp") or "Spectral"), bool(args.get("invert", False)))
-        if err:
-            return err
+        ramp, ramp_name = now.get("ramp"), args.get("color_ramp")
+        if ramp is None or ramp_name:
+            ramp_name = ramp_name or "Spectral"
+            ramp, err = _ramp(ramp_name)
+            if err:
+                return err
+        if args.get("invert"):
+            ramp.invert()
         lo, hi = _band_min_max(prov, band, args)
-        method = str(args.get("classification") or "continuous").lower()
+        method = args.get("classification", "continuous")
         modes = {
             "continuous": ("ShaderClassificationMethod.Continuous", "Continuous"),
             "equal_interval": ("ShaderClassificationMethod.EqualInterval", "EqualInterval"),
             "quantile": ("ShaderClassificationMethod.Quantile", "Quantile"),
         }
-        if method not in modes:
-            return tool_error("`classification` must be continuous, equal_interval or quantile.", code="BAD_ARGUMENT")
         shader_fn = QgsColorRampShader(lo, hi)
         shader_fn.setSourceColorRamp(ramp.clone())
         interp = getattr(getattr(Qgis, "ShaderInterpolationMethod", None), "Linear", None)
@@ -229,7 +283,7 @@ def _set_raster_style(args: dict[str, Any]) -> dict[str, Any]:
         renderer = QgsSingleBandPseudoColorRenderer(prov, band, shader)
         renderer.setClassificationMin(lo)
         renderer.setClassificationMax(hi)
-        info = {"min": lo, "max": hi, "color_ramp": args.get("color_ramp") or "Spectral", "classes": len(shader_fn.colorRampItemList())}
+        info = {"min": lo, "max": hi, "color_ramp": ramp_name or "unchanged", "classes": len(shader_fn.colorRampItemList())}
     elif kind == "singleband_gray":
         lo, hi = _band_min_max(prov, band, args)
         renderer = QgsSingleBandGrayRenderer(prov, band)
@@ -242,19 +296,16 @@ def _set_raster_style(args: dict[str, Any]) -> dict[str, Any]:
         renderer = QgsMultiBandColorRenderer(prov, *bands)
         setters = (renderer.setRedContrastEnhancement, renderer.setGreenContrastEnhancement, renderer.setBlueContrastEnhancement)
         for setter, b in zip(setters, bands):
-            stats = prov.bandStatistics(b)
-            setter(_stretch(prov, b, stats.minimumValue, stats.maximumValue))
+            setter(_stretch(prov, b, *_band_min_max(prov, b, args)))
         info = {"bands_rgb": bands}
-    elif kind == "hillshade":
-        renderer = QgsHillshadeRenderer(prov, band, float(args.get("azimuth") or 315), float(args.get("altitude") or 45))
-        renderer.setZFactor(float(args.get("z_factor") or 1))
-        info = {"azimuth": renderer.azimuth(), "altitude": renderer.altitude()}
     else:
-        return tool_error("`renderer` must be singleband_pseudocolor, singleband_gray, multiband_color or hillshade.", code="BAD_ARGUMENT")
+        renderer = QgsHillshadeRenderer(prov, band, args.get("azimuth", 315), args.get("altitude", 45))
+        renderer.setZFactor(args.get("z_factor", 1))
+        info = {"azimuth": renderer.azimuth(), "altitude": renderer.altitude()}
 
     lyr.setRenderer(renderer)
-    if args.get("opacity") not in (None, ""):
-        lyr.setOpacity(max(0.0, min(1.0, float(args["opacity"]))))
+    if opacity is not None:
+        lyr.setOpacity(opacity)
     _refresh(lyr)
     _refresh_legend(lyr)
     return {"status": "ok", "layer": lyr.name(), "renderer": kind, "band": band, **info}
@@ -281,6 +332,7 @@ def _ok_pair(res: Any) -> tuple[bool, str]:
     return bool(res), ""
 
 
+@export_tool
 def _manage_layer_style(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     from qgis.PyQt.QtXml import QDomDocument
 
@@ -300,8 +352,6 @@ def _manage_layer_style(args: dict[str, Any], settings: SettingsStore) -> dict[s
         _refresh(lyr); _refresh_legend(lyr)
         return {"status": "ok", "layer": lyr.name(), "style_from": src.name()}
 
-    if action not in ("save_qml", "load_qml", "save_sld", "load_sld"):
-        return tool_error("`action` must be save_qml, load_qml, save_sld, load_sld or copy_from.", code="BAD_ARGUMENT")
     write = action.startswith("save")
     target, _cf, perr = resolve_in_connected_folders(str(args.get("path") or ""), require_write=write, settings=settings)
     if perr:
@@ -309,19 +359,19 @@ def _manage_layer_style(args: dict[str, Any], settings: SettingsStore) -> dict[s
     ext = ".qml" if action.endswith("qml") else ".sld"
     if not target.lower().endswith(ext):
         target += ext
-    if action == "save_qml":
-        ok, msg = _ok_pair(lyr.saveNamedStyle(target))
-    elif action == "load_qml":
-        ok, msg = _ok_pair(lyr.loadNamedStyle(target))
-    elif action == "save_sld":
-        if not is_vector_layer(lyr):
+    if write:
+        if action == "save_sld" and not is_vector_layer(lyr):
             return tool_error("SLD export is only available for vector layers in QGIS.", code="NOT_A_VECTOR_LAYER")
-        ok, msg = _ok_pair(lyr.saveSldStyle(target))
+
+        def save(path: str) -> str:
+            ok, msg = _ok_pair(lyr.saveNamedStyle(path) if action == "save_qml" else lyr.saveSldStyle(path))
+            return "" if ok else msg or "QGIS refused"
+
+        write_new_files(target, save, arg_flag(args, "overwrite"))
     else:
-        ok, msg = _ok_pair(lyr.loadSldStyle(target))
-    if not ok:
-        return tool_error(f"{action} failed: {msg}", code="STYLE_FAILED")
-    if not write:
+        ok, msg = _ok_pair(lyr.loadNamedStyle(target) if action == "load_qml" else lyr.loadSldStyle(target))
+        if not ok:
+            return tool_error(f"{action} failed: {msg}", code="STYLE_FAILED")
         _refresh(lyr); _refresh_legend(lyr)
     return {"status": "ok", "layer": lyr.name(), "action": action, "path": target}
 
@@ -441,17 +491,19 @@ def register_qgis_desktop_tools(registry: ToolRegistry, settings: SettingsStore)
         category="cartography",
         danger="write",
         description=("Raster Layer Properties > Symbology: Singleband pseudocolor (QGIS color ramp, continuous / equal "
-                     "interval / quantile), Singleband gray, Multiband color (RGB bands), or Hillshade, with min/max stretch."),
+                     "interval / quantile), Singleband gray, Multiband color (RGB bands), or Hillshade, with min/max stretch. "
+                     "Settings that are not given stay as they are."),
         parameters={"type": "object", "properties": {
             "layer": {"type": "string", "description": "Raster layer name or ID (default: active layer)."},
-            "renderer": {"type": "string", "enum": ["singleband_pseudocolor", "singleband_gray", "multiband_color", "hillshade"]},
-            "band": {"type": "integer", "description": "Band number (default 1)."},
+            "renderer": {"type": "string", "enum": ["singleband_pseudocolor", "singleband_gray", "multiband_color", "hillshade"],
+                         "description": "Default: the renderer that the other arguments belong to, else the current one."},
+            "band": {"type": "integer", "description": "Band number (default: the current band, else 1)."},
             "color_ramp": {"type": "string", "description": "QGIS color ramp name, e.g. Spectral, Viridis, RdYlGn, Greys, Magma, Turbo."},
             "invert": {"type": "boolean", "description": "Invert the color ramp."},
             "classification": {"type": "string", "enum": ["continuous", "equal_interval", "quantile"]},
             "classes": {"type": "integer", "description": "Number of classes (equal_interval / quantile)."},
-            "min": {"type": "number", "description": "Stretch minimum (default: band minimum)."},
-            "max": {"type": "number", "description": "Stretch maximum (default: band maximum)."},
+            "min": {"type": "number", "description": "Stretch minimum (default for a new renderer: band minimum)."},
+            "max": {"type": "number", "description": "Stretch maximum (default for a new renderer: band maximum)."},
             "red_band": {"type": "integer"}, "green_band": {"type": "integer"}, "blue_band": {"type": "integer"},
             "azimuth": {"type": "number", "description": "Hillshade light direction (default 315)."},
             "altitude": {"type": "number", "description": "Hillshade light altitude (default 45)."},
@@ -464,12 +516,14 @@ def register_qgis_desktop_tools(registry: ToolRegistry, settings: SettingsStore)
         name="manage_layer_style",
         category="cartography",
         danger="write",
+        dynamic_danger=overwrite_danger,
         description=("Layer Styles: Save Style / Load Style as QML or SLD in a Connected Folder, or Copy Style from another "
                      "layer and paste it onto this one."),
         parameters={"type": "object", "properties": {
             "layer": {"type": "string", "description": "Target layer (default: active layer)."},
             "action": {"type": "string", "enum": ["save_qml", "load_qml", "save_sld", "load_sld", "copy_from"]},
             "path": {"type": "string", "description": "Style file path inside a Connected Folder."},
+            "overwrite": {"type": "boolean", "description": "For save_qml and save_sld: replace an existing file (default false). Only when the user asked for it."},
             "source_layer": {"type": "string", "description": "For copy_from: the layer whose style is copied."},
         }, "required": ["action"]},
         handler=lambda a: _manage_layer_style(a, settings),

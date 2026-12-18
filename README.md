@@ -8,8 +8,8 @@ It is the MCP companion of the **Q-Copilot** chat plugin. It has no chat panel a
 - **Project and layers**: read project context, layer info, features, and field statistics; add data; manage the layer tree; zoom; select; evaluate expressions.
 - **Work like a QGIS user**: see what you see (`get_user_context`: active layer, selected features, Map Canvas view, pending edits); navigate the Map Canvas (pan, scale, rotation, Zoom Full / Last / Next / to Selection); edit features (add / update / delete, Toggle Editing, Save Layer Edits, Rollback Edits); Field Calculator; add / delete / rename fields; Layer Properties (rename, Set Layer CRS, opacity, Provider Feature Filter, scale-dependent visibility, joins); and New / Open / Save / Save As project and Project CRS; Identify Features and Measure Line / Area; raster symbology (pseudocolor, gray, RGB, hillshade); Load / Save / Copy Style (QML, SLD); Set Active Layer and Duplicate Layer. For anything else, `run_pyqgis` opens the agent's PyQGIS code in the QGIS Python Console editor, where you review it and click Run Script. Edits stay in the edit buffer, visible in the Attribute Table and undoable with Ctrl+Z, until they are saved.
 - **Processing**: run any QGIS Processing algorithm, plus smart macros (`prepare_clean_layer`, `spatial_aggregate_smart`, `plan_spatial_workflow`).
-- **Quality control**: GeoQC topology audits and safe geometry repair (overlaps, gaps, slivers, dangles, self-intersections, datum checks), with Indonesian presets (administrative boundaries, land parcels, forest areas, roads, concessions vs forest areas). Judge a layer by its PASS/FAIL verdict, not the score alone; the preset thresholds are GeoQC defaults, not an official BIG/SNI compliance check. Repairs always go to a new layer, and any change that moves a boundary more than 5 m or changes an area more than 5% is rolled back and pinned in `QC_Review_<layer>` for you to check.
-- **Cartography and output**: ColorBrewer themes, labels, `render_map` (returns a PNG to the agent), print layouts, PDF/image export, and GeoPackage + SLD + ISO 19157-1 lineage bundles.
+- **Quality control**: GeoQC topology audits and safe geometry repair (overlaps, gaps, slivers, dangles, self-intersections, datum checks), with Indonesian presets (administrative boundaries, land parcels, forest areas, roads, concessions vs forest areas). Judge a layer by its verdict, not the score alone: PASS, FAIL, or PARTIAL when no error was found but not everything could be checked. The preset thresholds are GeoQC defaults, not an official BIG/SNI compliance check. Repairs always go to a new layer, and any change that moves a boundary more than 5 m or changes an area more than 5% is rolled back and pinned in `QC_Review_<layer>` for you to check. Road repair also splits roads where they cross. It cannot tell a flyover from a junction, so every split crossing is pinned there too.
+- **Cartography and output**: ColorBrewer themes, labels, `render_map` (returns a PNG to the agent), print layouts, PDF/image export, vector export (GeoPackage, GeoJSON, Shapefile, FlatGeobuf, CSV, KML, XLSX), and GeoPackage bundles with SLD styles and ISO 19157-1 lineage. Exporting to an existing GeoPackage adds a table and leaves the other tables alone.
 - **Data access**: Connected Folders (Read-Only or Read & Write) and QGIS Browser connections you mark Active (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OAPIF, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, SensorThings), plus OSM Overpass, STAC search, and geocoding.
 - **Open data**: `open_data_catalog` lists ready-made open datasets and `load_open_dataset` downloads one, clipped to a layer, the map view, or a bounding box, and adds it with its license and attribution in the layer metadata (see below).
 
@@ -35,7 +35,7 @@ Notes:
 - WorldPop is not included because it is not reachable on every network. GHSL covers the same use.
 
 ## Quick start (no technical setup)
-1. **Install the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**, select `q_copilot_mcp.zip`, and click **Install Plugin**. The MCP server starts automatically.
+1. **Install the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins...** and search for *Q-Copilot MCP*. If it is not listed, download the ZIP from its [page in the QGIS plugin repository](https://plugins.qgis.org/plugins/q_copilot_mcp/), then use **Install from ZIP** in the same dialog. Do not install the **Code -> Download ZIP** file from GitHub: its folder name is not a valid plugin name. The MCP server starts automatically.
 2. **Install your AI agent**, for example Google Antigravity or Claude Code.
 3. **Connect.** Click the **Q-Copilot MCP** toolbar icon. The panel opens under the **Layers** panel. Make sure the switch is **ON**, then click **Connect** next to your agent. No token, JSON editing, or Python install is needed.
 4. **Reload the agent.** In Antigravity, open **Additional Options (...) -> MCP Servers** and refresh, or restart Antigravity. For Claude Code, start a new session. Then ask, for example: *"list the layers in my QGIS project"*.
@@ -48,7 +48,7 @@ Notes:
   - grey *Not set up yet* or *Not installed*.
 
   Other MCP clients, such as MCP Inspector, are added to the dropdown by name.
-- **Permission.** *Ask* (read only), *Careful* (the default: an approval dialog in QGIS for each change), or *Autopilot* (no approval).
+- **Permission.** *Ask* (read only), *Careful* (the default: an approval dialog in QGIS for each change), or *Autopilot* (asks only before something risky, see [How it works and what it protects](#how-it-works-and-what-it-protects)).
 - **Activity.** A live log of agents connecting and every tool that runs.
 - **Buttons.** Connected Folders, Data Connections, Server Settings (port and manual setup for other agents), and About. About lists every tool agents can use, grouped like the QGIS menus.
 
@@ -119,6 +119,25 @@ To remove it again: `claude mcp remove qgis --scope user`.
 
 **Other MCP clients**: point them to `http://127.0.0.1:8765/mcp` (Streamable HTTP, no authentication header). For stdio-only clients, run `python mcp_stdio_bridge.py --port 8765` as the server command.
 
+## Where your data is processed
+**GIS processing runs on your computer.** Overlays, buffers, GeoQC, styling, layouts and exports are done by your own QGIS. The MCP server is a small local program inside QGIS, not a cloud service. Layers that come from a database or web service are still read from that server.
+
+**The AI model runs wherever your agent runs it.** For Claude Code and Antigravity, that is normally the provider's cloud.
+
+```
+AI model (usually cloud)      decides which tool to use
+      | internet
+Agent, e.g. Claude Code       on your computer
+      | MCP, 127.0.0.1 only
+Q-Copilot MCP inside QGIS     runs the overlay, buffer, ...
+```
+
+For an overlay, the agent receives a summary: status, output layer name and ID, CRS and feature count. The geometry of the result is not sent. Other tools do return data, and the agent normally passes it to its AI model: layer and field names, attribute rows (up to 500 per call), statistics, coordinates, the contents of files it reads, and map images from `render_map`.
+
+- **Ask mode is not a privacy setting.** It prevents changes, but what the agent reads can still be sent to its AI model.
+- **For confidential data**, check your AI provider's data policy, or use an MCP client with a local model. Basemaps, geocoding, OSM, STAC and open datasets also contact their own online services.
+- Agents can read every layer already loaded in the project. To load a file from a folder you have not connected, or to run a Processing tool that reads or writes one there, they need your approval every time, also in *Autopilot*. The dialog shows the path.
+
 ## Troubleshooting
 | Symptom | Cause and fix |
 |---|---|
@@ -130,7 +149,8 @@ To remove it again: `claude mcp remove qgis --scope user`.
 | A tool call hangs, then fails with `QGIS_TIMEOUT` | An approval dialog is waiting in QGIS, possibly behind another window. Answer it; calls give up after 10 minutes. |
 | Tools fail with `READ_ONLY_MODE` | **Permission** is set to *Ask* (read only). Choose *Careful* or *Autopilot* in the panel. |
 | Tools fail with `USER_DENIED` | You clicked **Deny** in the approval dialog. Tell the agent what to do instead. |
-| File or project tools fail with `PATH_NOT_ALLOWED` | Agents only reach folders you connect. Add the folder with **Connected Folders** in the panel (Read-Only or Read & Write). |
+| Tools fail with `BAD_ARGUMENT` | The agent used an argument name or value that the tool does not have. Nothing was run, and the message tells the agent what to correct. |
+| File or project tools fail with `PATH_NOT_ALLOWED` | These tools only reach folders you connect. Add the folder with **Connected Folders** in the panel (Read-Only or Read & Write). |
 | `run_pyqgis` "worked" but nothing changed | It only opens the code in the QGIS Python Console editor. Review it and click **Run Script**. |
 | The agent sits behind a corporate proxy | Add `127.0.0.1,localhost` to `NO_PROXY`. |
 
@@ -216,16 +236,21 @@ The user decides, per plugin, in the **Plugins** dialog of the Q-Copilot MCP pan
 
 The level is checked on every call, so a change in the dialog applies immediately. Agents reach plugin tools through four fixed MCP tools (`list_plugin_tools`, `call_plugin_tool`, `list_plugin_actions`, `trigger_plugin_action`), so the tool list does not change when plugins load.
 
-Registered tools still obey the **Permission** mode and approval dialogs like built-in tools: *Ask* blocks `write` and `destructive` plugin tools, *Careful* asks before each one, and "Allow for this session" is remembered per plugin tool and danger level, not for all plugin tools: allowing a `write` call does not allow a `destructive` call of the same tool (for example `kugi.export` with `overwrite=true`). `trigger_plugin_action` is different: it works in *Ask* mode too (opening a dialog changes nothing by itself), but it **always** asks for your approval, in every mode including *Autopilot*.
+Registered tools still obey the **Permission** mode and approval dialogs like built-in tools: *Ask* blocks `write` and `destructive` plugin tools, and *Careful* asks before each one. "Allow for this session" covers the `write` calls of one plugin tool, not those of other tools. A `destructive` call (for example `kugi.export` with `overwrite=true`) is asked every time. `trigger_plugin_action` is different: it works in *Ask* mode too (opening a dialog changes nothing by itself), but it **always** asks for your approval, in every mode including *Autopilot*.
 
 ## Building the ZIP / development
-- Tests: `tests/test_geoqc.py` runs with QGIS's Python (for example `python-qgis-ltr.bat tests\test_geoqc.py`). The `tests` folder is left out of the ZIP.
+- Tests: run them from the plugin folder with QGIS's Python, for example `python-qgis-ltr.bat -m unittest discover -s tests -t .`. The `tests` folder is left out of the ZIP.
 - Build: `git archive --format=zip --prefix=q_copilot_mcp/ -o ../q_copilot_mcp.zip HEAD`. Keep the ZIP **outside** the source folder.
 - Never link the source folder into a QGIS profile's `python/plugins` folder (junction or symlink). Installing a ZIP or uninstalling there deletes the linked folder's contents.
 
 ## How it works and what it protects
 - **Local only, no token.** The server binds to `127.0.0.1`, so other computers cannot reach it. Requests with a non-loopback `Host` or `Origin` header are rejected, so web pages in your browser cannot drive QGIS. Programs running on your own computer can connect, so switch the server OFF in the panel when you don't need it.
-- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. *Autopilot* runs changes without asking. `run_pyqgis` never runs code by itself: it opens the code in the QGIS Python Console editor, and nothing happens until you click Run Script. Feature edits are kept unsaved in the layer's edit buffer, where Ctrl+Z works, unless you or the agent saves them; saved edits cannot be undone. Project files are opened and saved only inside Connected Folders, and opening or creating a project never discards unsaved work unless you agree.
+- **You stay in control.** *Ask* mode blocks every change. In *Careful* mode (the default), an approval dialog (Allow once / Allow for this session / Deny) appears inside QGIS for each change. "Allow for this session" covers one tool and one action, for example renaming files but not deleting them. Calls that delete, overwrite, or save edits for good are asked every time. *Autopilot* runs changes without asking, with the exceptions below. `run_pyqgis` never runs code by itself: it opens the code in the QGIS Python Console editor, and nothing happens until you click Run Script. Feature edits are kept unsaved in the layer's edit buffer, where Ctrl+Z works, unless you or the agent saves them; saved edits cannot be undone. Project files are opened and saved only inside Connected Folders, and opening or creating a project never discards unsaved work unless you agree.
+- **Some calls are asked every time, in every mode.** The dialog appears, also in *Autopilot*, before a call would:
+  - throw away unsaved work, such as your edits, a temporary layer, or an unsaved project. The dialog lists what would be lost;
+  - open or write a file outside your Connected Folders;
+  - run Python code, start another program, or send a file to a web address through a Processing tool. Normal raster calculator formulas and SQL texts are not asked about.
+- **Your files, layouts, and styles are kept.** Exports, saved styles, text files, Processing outputs, and copied or moved files never replace an existing file or GeoPackage table unless the agent explicitly asks to overwrite it. A new print layout gets a number behind its name when that name is taken. Styling and labelling change only the settings the agent names, so your classes and other settings stay. Files that the agent deletes go to the Recycle Bin (Trash); if that is not possible, they are not deleted.
 - **Same guard rails as Q-Copilot.** The spatial pre-flight harness (CRS, geodesic, and MAUP checks) runs on every call, secrets are scrubbed from results, and `render_map` returns a real PNG image to the agent.
 - **QGIS-safe threading.** Requests arrive on background threads, but every QGIS operation runs on the main Qt thread, one call at a time.
 - **Proxies.** If an agent sits behind a corporate proxy, add `127.0.0.1,localhost` to `NO_PROXY`.

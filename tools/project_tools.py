@@ -14,7 +14,6 @@ from ..core.compat import (
     add_layer_cartographic,
     build_no_geom_request,
     clean_attr_value,
-    detach_locked_canvas_layers,
     fast_feature_count,
     is_raster_layer,
     is_run_cancelled,
@@ -22,13 +21,26 @@ from ..core.compat import (
     layer_cartographic_rank,
     make_coord_transform,
     qgis_no_geometry_flag,
-    reattach_canvas_layers,
+    sanitize_windows_filename,
     sort_layer_tree_cartographic,
     stop_and_wait_canvas_rendering,
     sync_canvas_after_layer_load,
 )
+from ..core.safe_export import (
+    FILE_DRIVERS,
+    ExportError,
+    check_file_type,
+    export_files,
+    export_tables,
+    export_tool,
+    file_extension,
+    file_notes,
+    output_crs,
+    vector_layers,
+)
 from ..core.spatial_harness import layer_wgs84_bounds, resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
+from ..core.unsaved_work import removal_losses, removal_notices
 
 
 def collect_live_project_context() -> dict[str, Any]:
@@ -347,6 +359,28 @@ def _set_layer_visibility(args: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "layer": lyr.name(), "visible": bool(args.get("visible", True))}
 
 
+def _layer_to_remove(args: dict[str, Any]) -> tuple[Any, dict[str, Any] | None]:
+    """(layer, error or None); a name that several layers have is refused, because only one of them is meant."""
+    from qgis.core import QgsProject
+
+    ref = str(args.get("layer") or "").strip()
+    layer = resolve_qgis_layer(ref)
+    if layer is None:
+        return None, tool_error(f"Layer '{ref}' not found.", code="LAYER_NOT_FOUND", suggestion="Call `list_layers` for the exact names.")
+    project = QgsProject.instance()
+    same = [layer] if layer.id() == ref else project.mapLayersByName(ref) or [
+        lyr for lyr in project.mapLayers().values() if lyr.name().strip().lower() == ref.lower()]
+    if len(same) > 1:
+        return None, tool_error(f"{len(same)} layers are called '{layer.name()}'. Nothing was removed.", code="AMBIGUOUS_LAYER",
+                                suggestion="Find out which one is meant and call again with its ID.",
+                                layers=[{"id": lyr.id(), "name": lyr.name(), "feature_count": fast_feature_count(lyr)} for lyr in same[:20]])
+    return layer, None
+
+
+def _is_removal(args: dict[str, Any]) -> bool:
+    return args.get("action") == "remove_layer"
+
+
 def _manage_layer_tree(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsProject
     proj = QgsProject.instance()
@@ -372,13 +406,13 @@ def _manage_layer_tree(args: dict[str, Any]) -> dict[str, Any]:
         notes = sort_layer_tree_cartographic(target_grp, recursive=not bool(gname))
         return {"status": "ok", "ordered": bool(notes), "notes": notes or ["Layer Panel order already follows Point -> Line -> Polygon -> Raster -> Basemap."]}
     if action == "remove_layer":
-        lyr = resolve_qgis_layer(str(args.get("layer") or ""))
-        if lyr is None:
-            return tool_error("Layer not found.")
-        lname = lyr.name()
+        lyr, err = _layer_to_remove(args)
+        if err:
+            return err
+        out, lost = {"status": "ok", "removed_layer": lyr.name()}, removal_losses(lyr)
         stop_and_wait_canvas_rendering()
         proj.removeMapLayer(lyr.id())
-        return {"status": "ok", "removed_layer": lname}
+        return {**out, "lost": lost} if lost else out
     if action == "set_active_layer":
         import qgis.utils
         lyr = resolve_qgis_layer(str(args.get("layer") or ""))
@@ -441,7 +475,7 @@ def _manage_bookmarks_and_themes(args: dict[str, Any]) -> dict[str, Any]:
 def _add_data(args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
 
-    uri = str(args.get("uri") or args.get("source") or "").strip()
+    uri = str(args.get("uri") or "").strip()
     if not uri:
         return tool_error("Provide `uri` (file path, /vsicurl/ COG URL, WFS/WMS/XYZ URI, or GeoJSON URL).")
     provider = str(args.get("provider") or "auto").strip().lower()
@@ -471,41 +505,35 @@ def _add_data(args: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "layer_name": lyr.name(), "layer_id": lyr.id(), "crs": lyr.crs().authid(), "cartographic_tier": tier, "canvas_sync": canvas_sync}
 
 
+@export_tool
 def _export_layer(args: dict[str, Any]) -> dict[str, Any]:
     from ..core.connected_folders import resolve_in_connected_folders
-    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsVectorFileWriter
 
-    lyr = resolve_qgis_layer(str(args.get("layer") or ""))
-    if lyr is None:
-        return tool_error("Layer not found.")
-    raw_out = str(args.get("output_path") or "").strip()
-    resolved, _, err = resolve_in_connected_folders(raw_out, require_write=True)
-    if err:
-        return tool_error(err, code="FOLDER_PERMISSION_DENIED")
+    def writable(path: str) -> str:
+        resolved, _, err = resolve_in_connected_folders(path, require_write=True)
+        if err:
+            raise ExportError(err, "FOLDER_PERMISSION_DENIED")
+        return resolved
 
-    os.makedirs(os.path.dirname(resolved), exist_ok=True)
-    ext = os.path.splitext(resolved)[1].lower()
-    drv_map = {".gpkg": "GPKG", ".geojson": "GeoJSON", ".shp": "ESRI Shapefile", ".fgb": "FlatGeobuf", ".csv": "CSV"}
-    driver = drv_map.get(ext, "GPKG")
-
-    detached = detach_locked_canvas_layers([resolved])
-    try:
-        opts = QgsVectorFileWriter.SaveVectorOptions()
-        opts.driverName = driver
-        opts.fileEncoding = "UTF-8"
-        tcrs = str(args.get("target_crs") or "").strip()
-        if tcrs:
-            crs_obj = QgsCoordinateReferenceSystem(f"EPSG:{tcrs}" if tcrs.isdigit() else tcrs)
-            if crs_obj.isValid() and crs_obj != lyr.crs():
-                opts.ct = QgsCoordinateTransform(lyr.crs(), crs_obj, QgsProject.instance().transformContext())
-        code, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(
-            lyr, resolved, QgsProject.instance().transformContext(), opts
-        )
-        if code != QgsVectorFileWriter.WriterError.NoError:
-            return tool_error(f"Export failed: {msg}")
-    finally:
-        reattach_canvas_layers(detached)
-    return {"status": "ok", "output_path": resolved, "driver": driver}
+    ref, raw_out = str(args.get("layer") or "").strip(), str(args.get("output_path") or "").strip()
+    if not ref or not raw_out:
+        raise ExportError("Provide both `layer` and `output_path`.", "MISSING_PATH")
+    layer = vector_layers([ref])[0]
+    path = writable(raw_out)
+    if os.path.isdir(path):
+        path = writable(os.path.join(path, sanitize_windows_filename(layer.name()) + ".gpkg"))
+    elif not file_extension(path):
+        path = writable(path + ".gpkg")
+    ext = file_extension(path)
+    check_file_type(ext)
+    options = {"overwrite": arg_flag(args, "overwrite"), "crs": output_crs(args.get("target_crs"), [layer], ext)}
+    if ext == ".gpkg":
+        table = sanitize_windows_filename(str(args.get("table_name") or "").strip() or layer.name())
+        row = export_tables([(layer, table)], path, **options)[0]
+    else:
+        row = export_files([(layer, path)], **options)[0]
+        row.pop("file")
+    return {"status": "ok", "output_path": path, "driver": FILE_DRIVERS[ext], **row, "notes": file_notes(ext)}
 
 
 def register_project_tools(registry: ToolRegistry) -> None:
@@ -633,6 +661,9 @@ def register_project_tools(registry: ToolRegistry) -> None:
         name="manage_layer_tree",
         category="project",
         danger="write",
+        dynamic_danger=lambda a: "destructive" if _is_removal(a) else "write",
+        precheck=lambda a: _layer_to_remove(a)[1] if _is_removal(a) else None,
+        notices=lambda a: removal_notices(_layer_to_remove(a)[0]) if _is_removal(a) else [],
         description="Organize the QGIS Layers panel: order layers cartographically (Point -> Line -> Polygon -> Raster -> Basemap), create or rename Layer Groups, move layers into groups, Set Active Layer, Duplicate Layer, or Remove Layer.",
         parameters={
             "type": "object",
@@ -680,13 +711,16 @@ def register_project_tools(registry: ToolRegistry) -> None:
         name="export_layer",
         category="project",
         danger="write",
-        description="Export a vector layer to a Read & Write Connected Folder (.gpkg, .geojson, .shp, .fgb, .csv) with Windows NTFS lock protection.",
+        dynamic_danger=overwrite_danger,
+        description="Export a vector layer to a Read & Write Connected Folder (.gpkg, .geojson, .shp, .fgb, .csv, .kml, .xlsx). In an existing GeoPackage only the table of this layer is added; other tables stay as they are.",
         parameters={
             "type": "object",
             "properties": {
                 "layer": {"type": "string", "description": "Layer name or ID."},
-                "output_path": {"type": "string", "description": "Output file path inside a Read & Write Connected Folder."},
+                "output_path": {"type": "string", "description": "Output file path inside a Read & Write Connected Folder; its extension decides the file type."},
                 "target_crs": {"type": "string", "description": "Optional target EPSG code (e.g. 'EPSG:32748')."},
+                "table_name": {"type": "string", "description": "Optional table name in a GeoPackage (default: the layer name)."},
+                "overwrite": {"type": "boolean", "description": "Replace an existing table (GeoPackage) or file of the same name (default false). Only when the user asked for it."},
             },
             "required": ["layer", "output_path"],
         },

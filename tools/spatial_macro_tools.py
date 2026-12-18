@@ -5,8 +5,7 @@ Gold-Standard Composite Macro-Tools & DAG Pre-Flight Planner (Clean-Room, Window
 Fixes all Windows & Qt6 edge cases:
 - Uses `qgs_field(...)` (`QMetaType.Type` on Qt6 / `QVariant` on Qt5).
 - Uses `to_sqlite_ro_uri(...)` (`file:///C:/.../out.gpkg?mode=ro` RFC 8089 URI on Windows & UNCs).
-- Uses `detach_locked_canvas_layers(...)` + `release_qgis_handle(...)` (`del` + `gc.collect()`) to prevent
-  Windows NTFS `[WinError 32]` mandatory file-lock errors during GeoPackage creation and inspection.
+- Writes GeoPackages through `core/safe_export.py`, which replaces only the requested table.
 - Uses `sanitize_windows_filename(...)` on generated table/file names.
 """
 
@@ -27,14 +26,11 @@ from ..core.compat import (
     add_layer_cartographic,
     build_no_geom_request,
     clean_attr_value,
-    detach_locked_canvas_layers,
     fast_feature_count,
     is_run_cancelled,
     is_vector_layer,
     make_coord_transform,
     qgs_field,
-    reattach_canvas_layers,
-    release_qgis_handle,
     run_processing_safe,
     sanitize_windows_filename,
     sort_layer_tree_cartographic,
@@ -42,6 +38,17 @@ from ..core.compat import (
 )
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.output_guard import get_step_budget, get_task_batch_limit
+from ..core.safe_export import (
+    ExportError,
+    export_tables,
+    export_tool,
+    file_extension,
+    layer_refs,
+    output_crs,
+    settle_gpkg,
+    unique_names,
+    vector_layers,
+)
 from ..core.settings import SettingsStore
 from ..core.spatial_harness import (
     EpisodicSpatialMemory,
@@ -52,7 +59,7 @@ from ..core.spatial_harness import (
     recommend_projected_crs,
     resolve_qgis_layer,
 )
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, overwrite_danger, tool_error
 
 COLORBREWER_PALETTES: dict[str, list[str]] = {
     "YlGnBu": ["#ffffd9", "#c7e9b4", "#7fcdbb", "#41b6c4", "#1d91c0", "#225ea8", "#0c2c84"],
@@ -161,7 +168,7 @@ def _plan_spatial_workflow(args: dict[str, Any], settings: SettingsStore | None 
     else:
         crs_rec = {"recommended_epsg": "EPSG:3857", "rationale": "No valid layer extent available yet."}
 
-    eff = str(args.get("effort") or (settings.effort_level if settings is not None else "medium") or "medium").strip().lower()
+    eff = str((settings.effort_level if settings is not None else "") or "medium").strip().lower()
     max_tasks = get_task_batch_limit(eff)
     max_steps = get_step_budget(eff)
     over_budget = len(steps) > max_tasks
@@ -186,13 +193,13 @@ def _plan_spatial_workflow(args: dict[str, Any], settings: SettingsStore | None 
     }
     if over_budget:
         out_plan["task_limit_notice"] = (
-            f"Workflow ini berisi {len(steps)} task (batas optimal Effort {eff.capitalize()}: "
-            f"{max_tasks} task / {max_steps} step sekali jalan). Jalankan Batch 1 ({max_tasks} task pertama) dulu, "
-            f"lalu taruh sisa {len(steps) - max_tasks} task ke tombol Action Chip."
+            f"This workflow has {len(steps)} tasks (recommended limit for Effort {eff.capitalize()}: "
+            f"{max_tasks} tasks / {max_steps} steps per run). Run Batch 1 (the first {max_tasks} tasks) first, "
+            f"then put the remaining {len(steps) - max_tasks} tasks in an Action Chip button."
         )
     if len(steps) >= 6:
         out_plan["processing_model_tip"] = (
-            "Workflow >= 6 task berantai lebih hemat waktu dan token jika disimpan sebagai Processing Model (.model3) di QGIS untuk pemakaian rutin."
+            "For routine use, a chained workflow of 6 or more tasks saves time and tokens when stored as a QGIS Processing Model (.model3)."
         )
     return out_plan
 
@@ -595,152 +602,121 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _geometry_sample(layer: Any) -> dict[str, int]:
+    """Counts empty and invalid geometries in the first 10,000 features."""
+    sampled = empty = invalid = 0
+    for feat in layer.getFeatures():
+        if (sampled & 255) == 0 and is_run_cancelled():
+            raise ExportError("GeoPackage export cancelled by the user.", "CANCELLED")
+        geom = feat.geometry()
+        if geom is None or geom.isEmpty():
+            empty += 1
+        elif not geom.isGeosValid():
+            invalid += 1
+        sampled += 1
+        if sampled >= 10000:
+            break
+    return {"sampled": sampled, "empty": empty, "valid": sampled - empty - invalid}
+
+
+def _embed_style_and_metadata(layer: Any, gpkg_path: str, table: str, quality: dict[str, int], lineage: str) -> dict[str, Any]:
+    """Saves the layer style and an ISO 19157-1 quality note inside the GeoPackage."""
+    from qgis.core import QgsLayerMetadata, QgsVectorLayer
+
+    done = {"embedded_qml_and_ogc_sld": False, "embedded_iso19157_metadata": False}
+    stored = QgsVectorLayer(f"{gpkg_path}|layername={table}", layer.name(), "ogr")
+    if not stored.isValid():
+        return done
+    n, empty = quality["sampled"], quality["empty"]
+    try:
+        if layer.renderer() is not None:
+            stored.setRenderer(layer.renderer().clone())
+        done["embedded_qml_and_ogc_sld"] = not stored.saveStyleToDatabase(table, "Default Q-Copilot MCP Style (QML + OGC SLD)", True, "")
+        metadata = QgsLayerMetadata()
+        metadata.setTitle(layer.name())
+        metadata.setAbstract(
+            f"ISO 19157-1 Quality (sampled {n}/{stored.featureCount()}) — Completeness: {n - empty}/{n}; "
+            f"Topological Validity (OGC SFA): {quality['valid']}/{max(1, n - empty)}; CRS: {stored.crs().authid()}."
+        )
+        metadata.setHistory([f"[{datetime.datetime.now(datetime.timezone.utc).isoformat()}] {lineage}"])
+        stored.setMetadata(metadata)
+        stored.saveDefaultMetadata()
+        done["embedded_iso19157_metadata"] = True
+    except Exception as exc:
+        logging.getLogger("q_copilot_mcp").debug("Style or metadata not saved in the GeoPackage: %s", exc)
+    return done
+
+
+@export_tool
 def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    from qgis.core import (
-        QgsCoordinateReferenceSystem,
-        QgsCoordinateTransform,
-        QgsLayerMetadata,
-        QgsProject,
-        QgsVectorFileWriter,
-        QgsVectorLayer,
-    )
-
     raw_out = str(args.get("output_path") or "").strip()
-    if not raw_out.lower().endswith(".gpkg"):
-        raw_out += ".gpkg"
-    resolved_path, matched_cf, err = resolve_in_connected_folders(raw_out, require_write=True, settings=settings)
+    if not raw_out:
+        raise ExportError("Provide `output_path` (a .gpkg file).", "MISSING_PATH")
+    ext = file_extension(raw_out)
+    if ext not in ("", ".gpkg"):
+        raise ExportError(f"This tool writes .gpkg files, not '{ext}'.", "UNSUPPORTED_FORMAT", "Use `export_layer` for other file types.")
+    resolved_path, matched_cf, err = resolve_in_connected_folders(raw_out if ext else raw_out + ".gpkg", require_write=True, settings=settings)
     if err:
-        return tool_error(err, code="FOLDER_PERMISSION_DENIED")
-
-    refs = [str(x).strip() for x in (args.get("layers") or []) if str(x).strip()]
+        raise ExportError(err, "FOLDER_PERMISSION_DENIED")
+    refs = layer_refs(args.get("layers"))
     if not refs:
-        return tool_error("Provide at least one vector layer name/ID in `layers`.")
-
-    proj = QgsProject.instance()
-    os.makedirs(os.path.dirname(resolved_path), exist_ok=True)
-    tcrs_raw = str(args.get("target_crs") or "").strip()
-    tcrs = QgsCoordinateReferenceSystem(f"EPSG:{tcrs_raw}" if tcrs_raw.isdigit() else tcrs_raw) if tcrs_raw else None
+        raise ExportError("Provide at least one vector layer name/ID in `layers`.", "LAYER_NOT_FOUND")
+    layers = vector_layers(refs)
+    crs = output_crs(args.get("target_crs"), layers, ".gpkg")
     lineage = str(args.get("lineage_notes") or "Validated and bundled by Q-Copilot MCP Spatial Harness.").strip()
 
-    # Windows NTFS File-Lock Guard (`[WinError 32]` protection)
-    detached = detach_locked_canvas_layers([resolved_path])
-    exported: list[dict[str, Any]] = []
-    try:
-        if os.path.exists(resolved_path) and bool(args.get("overwrite", True)):
-            release_qgis_handle()
-            try:
-                os.remove(resolved_path)
-            except OSError:
-                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 615)
+    items, quality = [], {}
+    for idx, lyr in enumerate(layers, 1):
+        safe_stem = sanitize_windows_filename(lyr.name(), fallback=f"layer_{idx}")
+        table = "".join(c if (c.isalnum() or c == "_") else "_" for c in safe_stem).strip("_").lower() or f"layer_{idx}"
+        items.append((lyr, table))
+        quality[lyr.id()] = _geometry_sample(lyr)
 
-        for idx, ref in enumerate(refs):
-            lyr = resolve_qgis_layer(ref)
-            if lyr is None or not is_vector_layer(lyr):
-                return tool_error(f"Vector layer '{ref}' not found.")
-
-            safe_stem = sanitize_windows_filename(lyr.name(), fallback=f"layer_{idx+1}")
-            tbl = "".join(c if (c.isalnum() or c == "_") else "_" for c in safe_stem).strip("_").lower() or f"layer_{idx+1}"
-
-            fc_fast = fast_feature_count(lyr)
-            tot = fc_fast if fc_fast is not None else 0
-            inv, emp, sampled_n = 0, 0, 0
-            for feat in lyr.getFeatures():
-                if (sampled_n & 255) == 0 and is_run_cancelled():
-                    return tool_error("GeoPackage export cancelled by user.", code="CANCELLED")
-                g = feat.geometry()
-                if g is None or g.isEmpty():
-                    emp += 1
-                elif not g.isGeosValid():
-                    inv += 1
-                sampled_n += 1
-                if sampled_n >= 10000:
-                    break
-            if tot <= 0:
-                tot = sampled_n
-
-            opts = QgsVectorFileWriter.SaveVectorOptions()
-            opts.driverName = "GPKG"
-            opts.layerName = tbl
-            opts.fileEncoding = "UTF-8"
-            opts.layerOptions = ["SPATIAL_INDEX=YES"]
-            opts.actionOnExistingFile = (
-                QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
-                if (idx > 0 and os.path.exists(resolved_path))
-                else QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
-            )
-            out_crs = tcrs if (tcrs is not None and tcrs.isValid()) else lyr.crs()
-            if out_crs != lyr.crs():
-                opts.ct = QgsCoordinateTransform(lyr.crs(), out_crs, proj.transformContext())
-
-            rc, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(lyr, resolved_path, proj.transformContext(), opts)
-            if rc != QgsVectorFileWriter.WriterError.NoError:
-                return tool_error(f"GeoPackage write failed for '{lyr.name()}': {msg}")
-
-            gpkg_lyr = QgsVectorLayer(f"{resolved_path}|layername={tbl}", lyr.name(), "ogr")
-            st_ok, md_ok = False, False
-            if gpkg_lyr.isValid():
-                if lyr.renderer() is not None:
-                    gpkg_lyr.setRenderer(lyr.renderer().clone())
-                try:
-                    gpkg_lyr.saveStyleToDatabase(tbl, "Default Q-Copilot MCP Style (QML + OGC SLD)", True, "")
-                    st_ok = True
-                except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 660)
-                try:
-                    md = QgsLayerMetadata()
-                    md.setTitle(lyr.name())
-                    md.setAbstract(
-                        f"ISO 19157-1 Quality (sampled {sampled_n}/{tot}) — Completeness: {sampled_n - emp}/{sampled_n}; "
-                        f"Topological Validity (OGC SFA): {sampled_n - emp - inv}/{max(1, sampled_n - emp)}; CRS: {out_crs.authid()}."
-                    )
-                    md.setHistory([f"[{datetime.datetime.now(datetime.timezone.utc).isoformat()}] {lineage}"])
-                    gpkg_lyr.setMetadata(md)
-                    gpkg_lyr.saveDefaultMetadata()
-                    md_ok = True
-                except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 673)
-            del gpkg_lyr
-            release_qgis_handle()
-
-            exported.append({
-                "table": tbl,
-                "source_layer": lyr.name(),
-                "crs": out_crs.authid(),
-                "features": tot,
-                "iso19157_sampled": sampled_n,
-                "iso19157_valid_in_sample": sampled_n - emp - inv,
-                "embedded_qml_and_ogc_sld": st_ok,
-                "embedded_iso19157_metadata": md_ok,
-            })
-
-        # OGC GeoPackage 1.4 Core + R-Tree + SLD Style Table Compliance Verification (`?mode=ro`)
-        ogc_audit = {
-            "gpkg_spatial_ref_sys": False,
-            "gpkg_contents": False,
-            "gpkg_geometry_columns": False,
-            "layer_styles_table": False,
-            "rtree_indexes": [],
+    rows = export_tables(
+        items, resolved_path, overwrite=arg_flag(args, "overwrite"), crs=crs,
+        finish=lambda lyr, path, table: _embed_style_and_metadata(lyr, path, table, quality[lyr.id()], lineage))
+    exported = [
+        {
+            "table": row["table"],
+            "source_layer": row["layer"],
+            "crs": row["crs"],
+            "features": row["features"],
+            "iso19157_sampled": quality[lyr.id()]["sampled"],
+            "iso19157_valid_in_sample": quality[lyr.id()]["valid"],
+            "embedded_qml_and_ogc_sld": row["embedded_qml_and_ogc_sld"],
+            "embedded_iso19157_metadata": row["embedded_iso19157_metadata"],
         }
+        for lyr, row in zip(layers, rows)
+    ]
+
+    # OGC GeoPackage 1.4 Core + R-Tree + SLD Style Table Compliance Verification (`?mode=ro`)
+    ogc_audit: dict[str, Any] = {
+        "gpkg_spatial_ref_sys": False,
+        "gpkg_contents": False,
+        "gpkg_geometry_columns": False,
+        "layer_styles_table": False,
+        "rtree_indexes": [],
+    }
+    settle_gpkg(resolved_path)
+    try:
+        conn = sqlite3.connect(to_sqlite_ro_uri(resolved_path), uri=True)
         try:
-            ro_uri = to_sqlite_ro_uri(resolved_path)
-            conn = sqlite3.connect(ro_uri, uri=True)
-            try:
-                tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-                ogc_audit["gpkg_spatial_ref_sys"] = "gpkg_spatial_ref_sys" in tbls
-                ogc_audit["gpkg_contents"] = "gpkg_contents" in tbls
-                ogc_audit["gpkg_geometry_columns"] = "gpkg_geometry_columns" in tbls
-                ogc_audit["layer_styles_table"] = "layer_styles" in tbls
-                ogc_audit["rtree_indexes"] = [t for t in tbls if t.startswith("rtree_")]
-            finally:
-                conn.close()
-        except Exception:
-            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 702)
-    finally:
-        reattach_canvas_layers(detached)
+            tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            ogc_audit["gpkg_spatial_ref_sys"] = "gpkg_spatial_ref_sys" in tbls
+            ogc_audit["gpkg_contents"] = "gpkg_contents" in tbls
+            ogc_audit["gpkg_geometry_columns"] = "gpkg_geometry_columns" in tbls
+            ogc_audit["layer_styles_table"] = "layer_styles" in tbls
+            ogc_audit["rtree_indexes"] = [t for t in tbls if t.startswith("rtree_")]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logging.getLogger("q_copilot_mcp").debug("GeoPackage check skipped: %s", exc)
 
     sidecar = ""
-    if bool(args.get("write_lineage_sidecar", False)):
-        sidecar = resolved_path + ".lineage.json"
+    if arg_flag(args, "write_lineage_sidecar"):
+        folder, name = os.path.split(resolved_path)
+        present = {n.lower()[:-5] for n in os.listdir(folder) if n.lower().endswith(".json")}
+        sidecar = os.path.join(folder, unique_names([f"{name}.lineage"], blocked=present, avoid=present)[0] + ".json")
         with open(sidecar, "w", encoding="utf-8") as fh:
             json.dump({"standard": "ISO 19157-1:2023 & OGC GeoPackage 1.4", "tables": exported, "ogc_compliance": ogc_audit}, fh, indent=2)
 
@@ -848,6 +824,7 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
                 "sum_fields": {"type": "array", "items": {"type": "string"}, "description": "Explicit extensive fields to SUM."},
                 "weighted_mean_fields": {"type": "array", "items": {"type": "string"}, "description": "Explicit intensive fields for area-weighted mean."},
                 "apportion_extensive_by_area": {"type": "boolean", "description": "Apportion extensive counts by intersection area ratio."},
+                "force_raw_sum": {"type": "boolean", "description": "SUM the `sum_fields` even when a name looks like a rate or density. Only after checking with the user that it is a count."},
                 "output_name": {"type": "string", "description": "Optional output layer name."},
             },
             "required": ["target_layer"],
@@ -878,7 +855,8 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
         name="export_ogc_geopackage_bundle",
         category="spatial_harness",
         danger="write",
-        description="Export vector layers to an OGC-compliant GeoPackage (.gpkg) inside a Read & Write Connected Folder with Windows NTFS lock protection, verified R-tree indexes, embedded QML + OGC SLD styles, and embedded ISO 19157-1 lineage metadata.",
+        dynamic_danger=overwrite_danger,
+        description="Export vector layers to an OGC-compliant GeoPackage (.gpkg) inside a Read & Write Connected Folder with verified R-tree indexes, embedded QML + OGC SLD styles, and embedded ISO 19157-1 lineage metadata. Other tables of an existing GeoPackage stay as they are.",
         parameters={
             "type": "object",
             "properties": {
@@ -886,7 +864,7 @@ def register_spatial_macro_tools(registry: ToolRegistry, settings: SettingsStore
                 "layers": {"type": "array", "items": {"type": "string"}, "description": "Vector layer names or IDs to bundle."},
                 "target_crs": {"type": "string", "description": "Optional target EPSG code."},
                 "lineage_notes": {"type": "string", "description": "ISO 19157-1 processing lineage note embedded into GeoPackage metadata."},
-                "overwrite": {"type": "boolean", "description": "Overwrite existing .gpkg safely (default true)."},
+                "overwrite": {"type": "boolean", "description": "Replace existing tables of the same name (default false). Only when the user asked for it."},
                 "write_lineage_sidecar": {"type": "boolean", "description": "Also write `.lineage.json` sidecar (default false)."},
             },
             "required": ["output_path", "layers"],

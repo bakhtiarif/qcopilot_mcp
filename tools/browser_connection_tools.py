@@ -25,22 +25,22 @@ from typing import Any
 
 _LOG = logging.getLogger("q_copilot_mcp")
 
-from ..core.compat import add_layer_cartographic, is_vector_export_success, make_coord_transform, open_url_with_qgis_net, sync_canvas_after_layer_load
+from ..core.compat import add_layer_cartographic, is_vector_export_success, make_coord_transform, norm_path_key, open_url_with_qgis_net, sync_canvas_after_layer_load
 from ..core.connected_sources import (
     DATABASE_PROVIDERS,
     BrowserConnectionEntry,
     ConnectedSourceStore,
     redact_connection_uri,
 )
+from ..core.safe_export import ExportError, export_tables, export_tool, refuse_unsaved, vector_layers
 from ..core.settings import SettingsStore
-from ..core.spatial_harness import resolve_qgis_layer
-from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
+from ..core.tool_registry import ToolRegistry, ToolSpec, arg_flag, tool_error
 
 _HTTP_P = "http://"
 _HTTPS_P = "https://"
 _DEFAULT_DB_PORTS = {"postgres": 5432, "mssql": 1433, "oracle": 1521}
 
-_SQL_MUTATING_KEYWORDS_RE = re.compile(
+SQL_MUTATING_KEYWORDS_RE = re.compile(
     r"(?i)\b("
     r"INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE|REPLACE|"
     r"EXEC|EXECUTE|CALL|VACUUM|ATTACH|DETACH|COPY|"
@@ -70,7 +70,7 @@ def is_readonly_sql_safe(sql: str) -> tuple[bool, str]:
     if not re.match(r"(?i)^(SELECT|WITH|EXPLAIN|SHOW|PRAGMA\s+table_info)\b", stmt):
         return (False, "Only read-only `SELECT`, `WITH ... SELECT`, or `EXPLAIN` queries are permitted on Read-Only connections.")
 
-    hit = _SQL_MUTATING_KEYWORDS_RE.search(stmt)
+    hit = SQL_MUTATING_KEYWORDS_RE.search(stmt)
     if hit:
         return (False, f"Mutating or external-access SQL keyword `{hit.group(1).upper()}` is strictly blocked on Read-Only connections.")
 
@@ -89,7 +89,7 @@ def is_where_filter_safe(where_clause: str) -> tuple[bool, str]:
         return (True, "")
     if ";" in cleaned:
         return (False, "Semicolons (`;`) are blocked in WHERE filters.")
-    hit = _SQL_MUTATING_KEYWORDS_RE.search(cleaned)
+    hit = SQL_MUTATING_KEYWORDS_RE.search(cleaned)
     if hit:
         return (False, f"Keyword `{hit.group(1).upper()}` is blocked in Read-Only WHERE filters.")
     if _SELECT_INTO_RE.search(cleaned):
@@ -652,6 +652,67 @@ def _load_connection_layer(args: dict[str, Any], settings: SettingsStore) -> dic
     }
 
 
+def build_export_uri(base_uri: str, provider: str, schema: str, table: str, has_geometry: bool = True) -> str:
+    """Address of a table that does not exist yet (`tableUri` of a connection only knows existing tables)."""
+    from qgis.core import QgsDataSourceUri
+
+    uri = QgsDataSourceUri(base_uri)
+    schema = schema or {"postgres": "public", "mssql": "dbo"}.get(provider, "")
+    uri.setDataSource(schema, table, "geom" if has_geometry else "")
+    return uri.uri(False)
+
+
+def _table_address(provider: str, source: str) -> tuple[str, ...]:
+    """What identifies a database table, to recognise the table a layer is stored in."""
+    from qgis.core import QgsDataSourceUri
+
+    uri = QgsDataSourceUri(source)
+    database = norm_path_key(uri.database()) if provider == "spatialite" else uri.database()
+    schema = uri.schema() or {"postgres": "public", "mssql": "dbo"}.get(provider, "")
+    return (provider, uri.service(), uri.host().lower(), database, schema.lower(), uri.table().lower())
+
+
+@export_tool
+def _export_to_connection(args: dict[str, Any], entry: BrowserConnectionEntry) -> dict[str, Any]:
+    from qgis.core import QgsProject, QgsVectorLayerExporter
+
+    ref = str(args.get("source_layer") or "").strip()
+    if not ref:
+        raise ExportError("Provide `source_layer` (layer name or ID).", "LAYER_NOT_FOUND")
+    layer = vector_layers([ref])[0]
+    schema = str(args.get("target_schema") or "").strip()
+    table = str(args.get("target_table") or "").strip() or layer.name().lower().replace(" ", "_")
+    overwrite = arg_flag(args, "overwrite")
+    try:
+        conn = _open_db_connection(entry)
+        base_uri = str(conn.uri())
+        if entry.provider == "ogr":
+            row = export_tables([(layer, table)], base_uri.split("|", 1)[0], overwrite=overwrite)[0]
+            return {"status": "ok", "connection": entry.name, "table": row["table"], "features": row["features"]}
+
+        uri = build_export_uri(base_uri, entry.provider, schema, table, has_geometry=layer.isSpatial())
+        address = _table_address(entry.provider, uri)
+        schema = address[4] if not schema else schema
+        if conn.tableExists(schema, table):
+            if not overwrite:
+                raise ExportError(f"The table '{table}' already exists in '{entry.name}'. Nothing was changed.", "FILE_EXISTS",
+                                  "Ask the user, then use another table name or pass overwrite=true to replace this table.")
+            readers = [lyr for lyr in QgsProject.instance().mapLayers().values()
+                       if lyr.providerType() == entry.provider and _table_address(entry.provider, lyr.source()) == address]
+            if layer in readers:
+                raise ExportError(f"Layer '{layer.name()}' is stored in the table '{table}', so it cannot replace itself.",
+                                  "SOURCE_IS_TARGET", "Use another table name.")
+            refuse_unsaved(readers)
+        code, message = QgsVectorLayerExporter.exportLayer(layer, uri, entry.provider, layer.crs(), False, {"overwrite": overwrite})[:2]
+        if not is_vector_export_success(code):
+            raise ExportError(f"Database export failed: {redact_connection_uri(str(message))}")
+        return {"status": "ok", "connection": entry.name, "schema": schema, "table": table, "features": int(layer.featureCount())}
+    except ExportError:
+        raise
+    except Exception as exc:
+        raise ExportError(f"Database export failed: {redact_connection_uri(str(exc))}") from exc
+
+
 def _query_or_write_connection(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
     action = str(args.get("action") or "sql_query").strip().lower()
     need_write = action == "export_layer"
@@ -677,7 +738,7 @@ def _query_or_write_connection(args: dict[str, Any], settings: SettingsStore) ->
                 f"Read-Only SQL Sandbox Blocked Query on '{entry.name}': {ro_reason}",
                 code="READONLY_SQL_BLOCKED",
             )
-        if not ok_ro and not bool(args.get("allow_mutation", False)):
+        if not ok_ro and not arg_flag(args, "allow_mutation"):
             return tool_error(
                 f"Mutating SQL detected ({ro_reason}). Pass `allow_mutation=True` only when intentionally modifying a Read & Write database.",
                 code="MUTATION_FLAG_REQUIRED",
@@ -698,24 +759,7 @@ def _query_or_write_connection(args: dict[str, Any], settings: SettingsStore) ->
             return tool_error(f"SQL execution failed on '{entry.name}': {redact_connection_uri(str(exc))}")
 
     if action == "export_layer":
-        from qgis.core import QgsVectorLayerExporter
-
-        lyr = resolve_qgis_layer(str(args.get("source_layer") or ""))
-        if lyr is None:
-            return tool_error("Source canvas layer not found.")
-        schema = str(args.get("target_schema") or "public").strip()
-        table = str(args.get("target_table") or lyr.name().lower().replace(" ", "_")).strip()
-        try:
-            conn = _open_db_connection(entry)
-            uri = conn.tableUri(schema, table)
-            err_code, err_msg = QgsVectorLayerExporter.exportLayer(
-                lyr, uri, entry.provider, lyr.crs(), False, {"overwrite": bool(args.get("overwrite", False))}
-            )
-            if not is_vector_export_success(err_code):
-                return tool_error(f"Database export failed: {redact_connection_uri(str(err_msg))}")
-            return {"status": "ok", "connection": entry.name, "schema": schema, "table": table}
-        except Exception as exc:
-            return tool_error(f"Database export failed: {redact_connection_uri(str(exc))}")
+        return _export_to_connection(args, entry)
 
     return tool_error(f"Unsupported action '{action}'.")
 
@@ -765,6 +809,8 @@ def register_browser_connection_tools(registry: ToolRegistry, settings: Settings
                 "filter": {"type": "string", "description": "Optional server-side pushdown filter (SQL WHERE, OGC CQL2, or OData $filter)."},
                 "limit_to_canvas_bbox": {"type": "boolean", "description": "Restrict fetched features to the current map canvas extent (recommended for huge remote tables)."},
                 "output_name": {"type": "string", "description": "Optional layer name in QGIS."},
+                "max_features": {"type": "integer", "minimum": 1, "description": "Load at most this many features (WFS, OGC API - Features, SensorThings)."},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Features per request (WFS, OGC API - Features, SensorThings)."},
             },
             "required": ["connection"],
         },
@@ -776,7 +822,7 @@ def register_browser_connection_tools(registry: ToolRegistry, settings: Settings
         danger="read",
         dynamic_danger=lambda a: (
             "destructive"
-            if (str(a.get("action") or "").lower() == "export_layer" or bool(a.get("allow_mutation")))
+            if (str(a.get("action") or "").strip().lower() == "export_layer" or arg_flag(a, "allow_mutation"))
             else "read"
         ),
         description="Run a Read-Only spatial SQL query across PostgreSQL/PostGIS, MS SQL Server, Oracle, or SpatiaLite/GeoPackage, or export a canvas layer into a Read & Write database connection.",
@@ -790,9 +836,9 @@ def register_browser_connection_tools(registry: ToolRegistry, settings: Settings
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max rows returned (default 100)."},
                 "allow_mutation": {"type": "boolean", "description": "Must be true ONLY when executing DDL/DML on a Read & Write database."},
                 "source_layer": {"type": "string", "description": "Canvas layer name/ID when action='export_layer'."},
-                "target_schema": {"type": "string", "description": "Target database schema when action='export_layer' (default 'public')."},
+                "target_schema": {"type": "string", "description": "Target database schema when action='export_layer' (default 'public' in PostgreSQL, 'dbo' in SQL Server)."},
                 "target_table": {"type": "string", "description": "Target table name when action='export_layer'."},
-                "overwrite": {"type": "boolean", "description": "Overwrite target table if true (default false)."},
+                "overwrite": {"type": "boolean", "description": "Replace an existing target table (default false). Only when the user asked for it."},
             },
             "required": ["connection"],
         },
