@@ -13,7 +13,7 @@ Open data catalog: keyless, openly licensed datasets loaded into QGIS for an are
 * Open-Meteo daily weather (historical archive and forecast) for points or a grid
 * Ina-Geoportal BIG (Badan Informasi Geospasial) ArcGIS MapServer services
 
-Network work runs on the MCP worker thread (`prefetch_open_dataset`, pure Python + GDAL, no QGIS
+Network work runs on a worker thread (`prefetch_open_dataset`, pure Python + GDAL, no QGIS
 objects); layers are created on the QGIS main thread (`_load_open_dataset`). Downloads use the QGIS
 proxy settings, or the system proxy, for urllib and for GDAL's curl.
 """
@@ -33,11 +33,12 @@ import urllib.parse
 import urllib.request
 from typing import Any, Iterator
 
-from ..core.compat import add_layer_cartographic, open_url_with_qgis_net
+from ..core.brand import PRODUCT, FILE_SLUG
+from ..core.compat import add_layer_cartographic, open_url_with_qgis_net, user_agent
 from ..core.settings import SettingsStore
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
-_UA = "QCopilotMCP-QGIS-Plugin/2.5 (+https://plugins.qgis.org)"
+_UA = user_agent()
 _MAX_DOWNLOAD = 400 * 1024 * 1024
 
 SOURCES: dict[str, dict[str, Any]] = {
@@ -221,13 +222,13 @@ def _tag(*parts: Any) -> str:
 
 
 def _cache_dir() -> str:
-    path = os.path.join(tempfile.gettempdir(), "qcopilot_mcp_cache")
+    path = os.path.join(tempfile.gettempdir(), f"{FILE_SLUG}_cache")
     os.makedirs(path, exist_ok=True)
     return path
 
 
 def _out_dir(args: dict[str, Any]) -> str:
-    path = str(args.get("_out_dir") or os.path.join(tempfile.gettempdir(), "qcopilot_mcp_open_data"))
+    path = str(args.get("_out_dir") or os.path.join(tempfile.gettempdir(), f"{FILE_SLUG}_open_data"))
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -709,7 +710,7 @@ def _set_metadata(layer: Any, license_text: str, attribution: str, source: str) 
     md.setTitle(layer.name())
     md.setLicenses([license_text])
     md.setRights([attribution])
-    md.setAbstract(f"Loaded by Q-Copilot MCP from {SOURCES[source]['title']}. {attribution}. License: {license_text}.")
+    md.setAbstract(f"Loaded by {PRODUCT} from {SOURCES[source]['title']}. {attribution}. License: {license_text}.")
     layer.setMetadata(md)
     try:
         layer.serverProperties().setAttribution(attribution)

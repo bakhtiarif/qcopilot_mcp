@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection
 from contextlib import closing
 from typing import Any
 
+from .brand import LOG_NAME
 from .compat import (
     close_connections,
     detach_layers,
@@ -36,7 +37,7 @@ from .safe_files import HalfDoneError, dataset_files, in_geodatabase, swap_files
 from .spatial_harness import resolve_qgis_layer
 from .tool_registry import tool_error
 
-_LOG = logging.getLogger("q_copilot_mcp")
+_LOG = logging.getLogger(LOG_NAME)
 
 FILE_DRIVERS = {
     ".gpkg": "GPKG",

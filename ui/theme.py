@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 
+from ..core.brand import LOG_NAME
 from ..core.compat import qt_enum
 
 
@@ -94,7 +95,7 @@ def detect_qgis_theme() -> ThemePalette:
             if lum < 132:
                 return DARK_THEME
     except Exception:
-        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 95)
     return LIGHT_THEME
 
 

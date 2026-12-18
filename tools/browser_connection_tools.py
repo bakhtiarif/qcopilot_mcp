@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-4 Universal Polymorphic QGIS Browser Connection Tools for Q-Copilot MCP.
+4 Universal Polymorphic QGIS Browser Connection Tools for the Q-Copilot plugins.
 
 Covers all 13 QGIS Browser families + Databases:
 - Databases (`postgres`, `mssql`, `oracle`, `spatialite`, `ogr`) with:
@@ -23,9 +23,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-_LOG = logging.getLogger("q_copilot_mcp")
+from ..core.brand import LOG_NAME, DATA_STEP
 
-from ..core.compat import add_layer_cartographic, is_vector_export_success, make_coord_transform, norm_path_key, open_url_with_qgis_net, sync_canvas_after_layer_load
+_LOG = logging.getLogger(LOG_NAME)
+
+from ..core.compat import add_layer_cartographic, is_vector_export_success, make_coord_transform, norm_path_key, open_url_with_qgis_net, sync_canvas_after_layer_load, user_agent
 from ..core.connected_sources import (
     DATABASE_PROVIDERS,
     BrowserConnectionEntry,
@@ -268,7 +270,7 @@ def _list_sources(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
         "total_discovered_in_qgis_browser": total_saved,
         "connections": [c.to_public_dict() for c in active],
         "note": (
-            "If a needed QGIS Browser connection is not listed above, ask the user to open the Q-Copilot MCP panel in QGIS, click the Data Connections button, and check 'Active' next to that connection."
+            f"If a needed QGIS Browser connection is not listed above, ask the user to {DATA_STEP} and check 'Active' next to that connection."
             if total_saved > len(active)
             else ""
         ),
@@ -339,7 +341,7 @@ def build_ogc_wfs_oapif_uri(
 def _fetch_ows_capabilities_xml(url: str, service: str, net_config: dict[str, Any] | None = None) -> str:
     sep = "&" if "?" in url else "?"
     cap_url = url if "getcapabilities" in url.lower() else f"{url}{sep}SERVICE={service.upper()}&REQUEST=GetCapabilities"
-    req = urllib.request.Request(cap_url, headers={"User-Agent": "QCopilot-QGIS/1.0"})
+    req = urllib.request.Request(cap_url, headers={"User-Agent": user_agent()})
     with open_url_with_qgis_net(req, timeout=15.0, net_config=net_config) as resp:
         return resp.read(6 * 1024 * 1024).decode("utf-8", errors="replace")
 
@@ -393,7 +395,7 @@ def _inspect_ows_capabilities(url: str, service: str, prefetched_xml: str = "") 
 
 
 def _inspect_json_endpoint(url: str, net_config: dict[str, Any] | None = None) -> Any:
-    req = urllib.request.Request(url, headers={"Accept": "application/json, application/geo+json", "User-Agent": "QCopilot-QGIS/1.0"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json, application/geo+json", "User-Agent": user_agent()})
     with open_url_with_qgis_net(req, timeout=15.0, net_config=net_config) as resp:
         return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
 
@@ -452,14 +454,14 @@ def _inspect_catalog(args: dict[str, Any], settings: SettingsStore) -> dict[str,
                 try:
                     tbls = conn.tables(sch) if sch else conn.tables()
                 except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 272)
+                    logging.getLogger(LOG_NAME).debug("Skipped item on fallback in %s:%d", __name__, 272)
                     continue
                 for t in tbls:
                     crs_list = []
                     try:
                         crs_list = [c.authid() for c in (t.crsList() or []) if c.authid()]
                     except Exception:
-                        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 278)
+                        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 278)
                     tables_out.append({
                         "schema": t.schema() or None,
                         "table": t.tableName(),
@@ -633,7 +635,7 @@ def _load_connection_layer(args: dict[str, Any], settings: SettingsStore) -> dic
                 try:
                     lyr.loadDefaultStyle()
                 except Exception:
-                    logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 431)
+                    logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 431)
         except ImportError:
             return tool_error("QgsVectorTileLayer is unavailable in this QGIS build.")
 

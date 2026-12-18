@@ -15,6 +15,7 @@ import logging
 import math
 from typing import Any
 
+from ..core.brand import PRODUCT, LOG_NAME
 from ..core.compat import clean_attr_value, is_raster_layer, is_vector_layer, make_coord_transform, qt_enum
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.safe_export import export_tool, write_new_files
@@ -405,7 +406,7 @@ def _console_editor(code: str, title: str) -> bool:
             button.setChecked(True)  # show the editor pane next to the console
         return True
     except (AttributeError, RuntimeError, TypeError) as exc:
-        logging.getLogger("q_copilot_mcp").debug("Python Console editor unavailable: %s", exc)
+        logging.getLogger(LOG_NAME).debug("Python Console editor unavailable: %s", exc)
         return False
 
 
@@ -418,7 +419,7 @@ def _copy_to_clipboard(text: str) -> bool:
         clip.setText(text)
         return True
     except (ImportError, RuntimeError) as exc:
-        logging.getLogger("q_copilot_mcp").debug("Clipboard unavailable: %s", exc)
+        logging.getLogger(LOG_NAME).debug("Clipboard unavailable: %s", exc)
         return False
 
 
@@ -431,7 +432,7 @@ def _run_pyqgis(args: dict[str, Any]) -> dict[str, Any]:
     if not code.strip():
         return tool_error("`code` is required.", code="BAD_ARGUMENT")
     purpose = " ".join(str(args.get("purpose") or "").split())[:200]
-    header = "# Proposed by an AI agent through Q-Copilot MCP. Review it, then click Run Script in this editor.\n"
+    header = f"# Proposed by an AI agent through {PRODUCT}. Review it, then click Run Script in this editor.\n"
     if purpose:
         header += f"# Purpose: {purpose}\n"
     script = f"{header}\n{code.rstrip()}\n"

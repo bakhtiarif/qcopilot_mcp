@@ -23,6 +23,7 @@ from typing import Any
 
 from qgis.PyQt.QtGui import QColor
 
+from ..core.brand import PRODUCT, LOG_NAME
 from ..core.compat import (
     add_layer_cartographic,
     build_no_geom_request,
@@ -347,7 +348,7 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
     try:
         run_processing_safe("native:createspatialindex", {"INPUT": work}, project=proj)
     except Exception:
-        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 285)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 285)
 
     work.setName(str(args.get("output_name") or f"{lyr.name()}_clean").strip())
     add_layer_cartographic(proj, work)
@@ -436,7 +437,7 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
                 try:
                     vals[col] = float(rv)
                 except (TypeError, ValueError):
-                    logging.getLogger("q_copilot_mcp").debug("Value of %s is not a number: %r", col, rv)
+                    logging.getLogger(LOG_NAME).debug("Value of %s is not a number: %r", col, rv)
         j_recs.append((jg, vals))
 
     pr = zone_lyr.dataProvider()
@@ -732,7 +733,7 @@ def _embed_style_and_metadata(layer: Any, gpkg_path: str, table: str, quality: d
     try:
         if layer.renderer() is not None:
             stored.setRenderer(layer.renderer().clone())
-        style_name = "Default Q-Copilot MCP Style (QML + OGC SLD)"
+        style_name = f"Default {PRODUCT} Style (QML + OGC SLD)"
         if hasattr(stored, "saveStyleToDatabaseV2"):  # saveStyleToDatabase is deprecated in QGIS 4
             _results, style_error = stored.saveStyleToDatabaseV2(table, style_name, True, "")
         else:
@@ -749,7 +750,7 @@ def _embed_style_and_metadata(layer: Any, gpkg_path: str, table: str, quality: d
         stored.saveDefaultMetadata()
         done["embedded_iso19157_metadata"] = True
     except Exception as exc:
-        logging.getLogger("q_copilot_mcp").debug("Style or metadata not saved in the GeoPackage: %s", exc)
+        logging.getLogger(LOG_NAME).debug("Style or metadata not saved in the GeoPackage: %s", exc)
     return done
 
 
@@ -769,7 +770,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
         raise ExportError("Provide at least one vector layer name/ID in `layers`.", "LAYER_NOT_FOUND")
     layers = vector_layers(refs)
     crs = output_crs(args.get("target_crs"), layers, ".gpkg")
-    lineage = str(args.get("lineage_notes") or "Validated and bundled by Q-Copilot MCP Spatial Harness.").strip()
+    lineage = str(args.get("lineage_notes") or f"Validated and bundled by {PRODUCT} Spatial Harness.").strip()
 
     items, quality = [], {}
     for idx, lyr in enumerate(layers, 1):
@@ -816,7 +817,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        logging.getLogger("q_copilot_mcp").debug("GeoPackage check skipped: %s", exc)
+        logging.getLogger(LOG_NAME).debug("GeoPackage check skipped: %s", exc)
 
     sidecar = ""
     if arg_flag(args, "write_lineage_sidecar"):
@@ -866,7 +867,7 @@ def _audit_cartography_and_quality(args: dict[str, Any], settings: SettingsStore
                 "axis_warning": detect_swapped_lat_lon(*wb) if wb else None,
             })
     except Exception:
-        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 752)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 752)
 
     lesson = str(args.get("record_project_lesson") or "").strip()
     if lesson:

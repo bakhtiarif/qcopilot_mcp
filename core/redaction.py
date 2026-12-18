@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Secret Redaction for tool payloads returned to MCP clients (Q-Copilot MCP).
+Secret redaction for logs, chat text and tool results (shared by the Q-Copilot plugins).
 """
 
 from __future__ import annotations

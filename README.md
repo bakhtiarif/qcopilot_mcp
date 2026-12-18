@@ -247,6 +247,7 @@ Registered tools still obey the **Permission** mode and approval dialogs like bu
 ## Building the ZIP / development
 - Tests: run them from the plugin folder with QGIS's Python, for example `python-qgis-ltr.bat -m unittest discover -s tests -t .`. The `tests` folder is left out of the ZIP.
 - Build: `git archive --format=zip --prefix=q_copilot_mcp/ -o ../q_copilot_mcp.zip HEAD`. Keep the ZIP **outside** the source folder.
+- Shared code: the files listed in `shared_code.json` must be identical in Q-Copilot MCP and Q-Copilot. Keep both repositories in one folder (`mcp_q_copilot` and `q_copilot`), edit a shared file in either one, then run `python dev/sync_shared.py --write` to copy it to the other. Without `--write` the script only checks. If the same file was edited in both, it stops; choose a side with `--from <folder>`. What differs between the plugins (name, logger, folder names) belongs in `core/brand.py`. `tests/test_shared_code.py` fails when a shared file was changed without a sync.
 - Never link the source folder into a QGIS profile's `python/plugins` folder (junction or symlink). Installing a ZIP or uninstalling there deletes the linked folder's contents.
 
 ## How it works and what it protects

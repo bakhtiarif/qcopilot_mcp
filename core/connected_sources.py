@@ -6,7 +6,7 @@ Thread-Safety & C++ SIP Crash Prevention:
 - `QgsProviderMetadata::connections(False)` in QGIS C++ runs `qDeleteAll(mProviderConnections)` and is NOT
   thread-safe across threads (and crashes in `sip`/`__dynamic_cast` if called concurrently or on non-DB providers
   like `vectortile`).
-- Q-Copilot MCP strictly:
+- The Q-Copilot plugins strictly:
   1. Never invokes `QgsProviderRegistry` / `QgsSettings` from background Python threads (`is_main_qt_thread()`).
   2. Queries `QgsProviderMetadata.connections(cached=True)` ONLY on the 5 relational database providers
      (`postgres`, `mssql`, `oracle`, `spatialite`, `ogr`), while discovering all OWS/Tiles/STAC/Cloud/3D/SensorThings
@@ -26,6 +26,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
+from .brand import LOG_NAME, DATA_STEP
 from .compat import is_main_qt_thread
 from .redaction import scrub_secrets
 from .settings import SettingsStore
@@ -224,14 +225,14 @@ def discover_qgis_browser_connections(custom_qsettings: Any = None, *, force_ref
                             # CRITICAL: cached=True prevents qDeleteAll() UAF on QgsAbstractProviderConnection*
                             conns = md.connections(True) or {}
                         except Exception:
-                            logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 211)
+                            logging.getLogger(LOG_NAME).debug("Skipped item on fallback in %s:%d", __name__, 211)
                             continue
                         for name, conn_obj in conns.items():
                             raw_uri = ""
                             try:
                                 raw_uri = str(conn_obj.uri() or "")
                             except Exception:
-                                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 217)
+                                logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 217)
                             auth_m = re.search(r"\bauthcfg=([A-Za-z0-9]{7})\b", raw_uri)
                             authcfg = auth_m.group(1) if auth_m else ""
                             ckey = f"{prov}::{name}"
@@ -245,7 +246,7 @@ def discover_qgis_browser_connections(custom_qsettings: Any = None, *, force_ref
                                 raw_params={"provider_connection": True},
                             )
             except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 231)
+                logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 231)
 
         # 2. QgsSettings Trees (WMS/WMTS, WCS, WFS/OAPIF, XYZ, Vector Tiles, ArcGIS REST, Cloud, STAC, Scenes, SensorThings)
         qs = custom_qsettings
@@ -316,7 +317,7 @@ class ConnectedSourceStore:
         if not active:
             return (
                 None,
-                "No QGIS Browser connections are currently Active for AI access. Ask the user to open the Q-Copilot MCP panel in QGIS (toolbar icon), click the Data Connections button, and enable the desired QGIS Browser connection.",
+                f"No QGIS Browser connections are currently Active for AI access. Ask the user to {DATA_STEP} and enable the desired QGIS Browser connection.",
             )
         needle = str(connection_or_key or "").strip()
         prov_low = str(provider or "").strip().lower()

@@ -14,8 +14,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from ..core.brand import PRODUCT
 from ..core.approval import Notice
-from ..core.compat import add_layer_cartographic, open_url_with_qgis_net
+from ..core.compat import add_layer_cartographic, open_url_with_qgis_net, user_agent
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
 _HTTPS = "https://"
@@ -49,7 +50,7 @@ def _geocode_http(args: dict[str, Any], net_config: dict[str, Any] | None = None
     limit = max(1, min(10, int(args.get("limit") or 5)))
     params = urllib.parse.urlencode({"q": q, "format": "jsonv2", "limit": limit})
     url = f"{_HTTPS}nominatim.openstreetmap.org/search?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "QCopilot-QGIS-Plugin/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent()})
     with open_url_with_qgis_net(req, timeout=15.0, net_config=net_config) as resp:
         rows = json.loads(resp.read().decode("utf-8", errors="replace"))
     results = [
@@ -78,7 +79,7 @@ def _reverse_geocode_http(args: dict[str, Any], net_config: dict[str, Any] | Non
     lat, lon = float(args["lat"]), float(args["lon"])
     params = urllib.parse.urlencode({"lat": lat, "lon": lon, "format": "jsonv2"})
     url = f"{_HTTPS}nominatim.openstreetmap.org/reverse?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "QCopilot-QGIS-Plugin/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent()})
     with open_url_with_qgis_net(req, timeout=15.0, net_config=net_config) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return {"lat": lat, "lon": lon, "display_name": data.get("display_name"), "address": data.get("address")}
@@ -215,7 +216,7 @@ def _overpass_json(query: str, net_config: dict[str, Any] | None = None) -> dict
     req = urllib.request.Request(
         f"{_HTTPS}overpass-api.de/api/interpreter",
         data=urllib.parse.urlencode({"data": query}).encode("utf-8"),
-        headers={"User-Agent": "QCopilot-QGIS-Plugin/1.0"},
+        headers={"User-Agent": user_agent()},
         method="POST",
     )
     with open_url_with_qgis_net(req, timeout=_OVERPASS_TIMEOUT + 15.0, net_config=net_config) as resp:
@@ -297,7 +298,7 @@ def _fetch_osm_overpass(args: dict[str, Any]) -> dict[str, Any]:
         md.setTitle(name)
         md.setLicenses([OSM_LICENSE])
         md.setRights([OSM_ATTRIBUTION])
-        md.setAbstract(f"OpenStreetMap features tagged {tag_key}{'=' + tag_val if tag_val else ''}, loaded by Q-Copilot MCP "
+        md.setAbstract(f"OpenStreetMap features tagged {tag_key}{'=' + tag_val if tag_val else ''}, loaded by {PRODUCT} "
                        f"from the Overpass API. {OSM_ATTRIBUTION}. License: {OSM_LICENSE}.")
         lyr.setMetadata(md)
         add_layer_cartographic(proj, lyr)
@@ -326,7 +327,7 @@ def _search_stac_http(args: dict[str, Any], net_config: dict[str, Any] | None = 
     req = urllib.request.Request(
         f"{stac_url}/search",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "QCopilot-QGIS-Plugin/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": user_agent()},
         method="POST",
     )
     with open_url_with_qgis_net(req, timeout=25.0, net_config=net_config) as resp:

@@ -17,9 +17,10 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 
+from .brand import LOG_NAME
 from .compat import release_qgis_handle, to_sqlite_ro_uri
 
-_LOG = logging.getLogger("q_copilot_mcp")
+_LOG = logging.getLogger(LOG_NAME)
 
 SHP_PARTS = frozenset({
     ".shx", ".dbf", ".prj", ".cpg", ".qpj", ".sbn", ".sbx", ".qix", ".fix", ".idm", ".ind", ".ain", ".aih", ".cst",

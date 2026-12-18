@@ -12,6 +12,7 @@ import string
 from collections.abc import Iterator
 from typing import Any
 
+from ..core.brand import PRODUCT, LOG_NAME, AI_USER
 from ..core.approval import Notice
 from ..core.compat import add_layer_cartographic, fast_feature_count, is_subpath, layer_file, layers_on_paths, norm_path_key, run_processing_safe
 from ..core.connected_folders import ConnectedFolderStore
@@ -73,7 +74,7 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
                 if opts:
                     row["enum_options"] = [{"index": i, "label": str(o)} for i, o in enumerate(opts)]
             except Exception:
-                logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 65)
+                logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 65)
         params_out.append(row)
 
     outputs_out = [{"name": o.name(), "description": o.description(), "type": o.type()} for o in alg.outputDefinitions()]
@@ -225,7 +226,7 @@ def _read_only_target(args: dict[str, Any]) -> dict[str, Any] | None:
 def _read_only_error(problem: str) -> dict[str, Any]:
     return tool_error(f"{problem} Nothing was run.", code="READ_ONLY_TARGET",
                       suggestion="Write the result to a new file or table instead, or ask the user to make the target Read & Write "
-                                 "in the Q-Copilot MCP panel.")
+                                 f"with Data Connections or Connected Folders in the {PRODUCT} panel.")
 
 
 def _connection_problem(name: str, provider: str) -> str:
@@ -233,7 +234,7 @@ def _connection_problem(name: str, provider: str) -> str:
     if any(e.enabled and e.writable and e.supports_write for e in entries):
         return ""
     state = "Read-Only" if any(e.enabled for e in entries) else "not Active"
-    return f"The {provider} connection '{name}' is {state} for agents in Q-Copilot MCP."
+    return f"The {provider} connection '{name}' is {state} for {AI_USER} in {PRODUCT}."
 
 
 def _file_of(value: str) -> str:
@@ -287,7 +288,7 @@ def _is_started_directly(algorithm: str) -> bool:
     try:
         program = str(QgsApplication.processingRegistry().algorithmById(algorithm).commandName())
     except Exception as exc:
-        logging.getLogger("q_copilot_mcp").debug("Could not find the program of %s: %s", algorithm, exc)
+        logging.getLogger(LOG_NAME).debug("Could not find the program of %s: %s", algorithm, exc)
         return False
     return not program or program.split()[0] in _STARTED_DIRECTLY
 
@@ -483,7 +484,7 @@ def register_processing_tools(registry: ToolRegistry) -> None:
         dynamic_danger=_processing_danger,
         notices=_processing_notices,
         precheck=_read_only_target,
-        description="Execute a QGIS Processing algorithm on project layers (guarded automatically by Q-Copilot MCP's Geodesic CRS, Disjoint BBox, and Anti-MAUP Pre-Flight Harness).",
+        description=f"Execute a QGIS Processing algorithm on project layers (guarded automatically by {PRODUCT}'s Geodesic CRS, Disjoint BBox, and Anti-MAUP Pre-Flight Harness).",
         parameters={
             "type": "object",
             "properties": {

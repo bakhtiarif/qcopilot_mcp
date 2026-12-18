@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Gold-Standard Spatial Intelligence Harness for Q-Copilot MCP (Clean-Room Core).
+Gold-Standard Spatial Intelligence Harness for the Q-Copilot plugins (Clean-Room Core).
 
 Elevates any LLM (including small, cheap, local, or text-only non-Vision models)
 to senior GIS analyst & cartographer precision via five deterministic engines:
@@ -24,11 +24,12 @@ import os
 import re
 from typing import Any
 
+from .brand import LOG_NAME
 from .compat import build_no_geom_request, clean_attr_value, fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform
 from .settings import SettingsStore
 from .tool_registry import AmbiguousLayerError
 
-_LOG = logging.getLogger("q_copilot_mcp")
+_LOG = logging.getLogger(LOG_NAME)
 
 
 def recommend_projected_crs(
@@ -553,7 +554,7 @@ def inspect_cartographic_state() -> dict[str, Any]:
                             try:
                                 fv = float(v)
                             except (TypeError, ValueError):
-                                logging.getLogger("q_copilot_mcp").debug("Skipped item on fallback in %s:%d", __name__, 475)
+                                logging.getLogger(LOG_NAME).debug("Skipped item on fallback in %s:%d", __name__, 475)
                                 continue
                             sampled += 1
                             for ri, rng in enumerate(ranges):
@@ -585,7 +586,7 @@ def inspect_cartographic_state() -> dict[str, Any]:
                         if missing_halo:
                             issues.append(f"LABEL_CONTRAST: Labels on '{lname}' over raster lack halo buffer.")
                     except Exception:
-                        logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 506)
+                        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 506)
 
         if not issues and vis_nodes:
             passed.append(f"Z-order ({len(vis_nodes)} visible layers), class balance, and label halo pass cartographic QA.")
@@ -670,7 +671,7 @@ class EpisodicSpatialMemory:
             if fn:
                 return os.path.normcase(os.path.normpath(fn))
         except Exception:
-            logging.getLogger("q_copilot_mcp").debug("Handled non-fatal fallback in %s:%d", __name__, 576)
+            logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 576)
         return "__active_workspace__"
 
     def _load(self) -> dict[str, list[str]]:

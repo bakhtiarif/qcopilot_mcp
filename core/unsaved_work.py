@@ -9,11 +9,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from .brand import PRODUCT, LOG_NAME
 from .approval import Notice
 from .compat import is_vector_layer
 
-EDIT_PREFIX = "Q-Copilot MCP"  # starts the name of every undo step made by a tool
-_OWN_RESULT = "q_copilot_mcp_own_result"
+EDIT_PREFIX = PRODUCT  # starts the name of every undo step made by a tool
+_OWN_RESULT = f"{LOG_NAME}_own_result"
 
 
 def remember_own_result(layer: Any) -> None:

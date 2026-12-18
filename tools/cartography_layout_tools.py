@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 Cartographic Styling, Halo Labeling, Visual Map Rendering (`Image Vision`),
-Automated Print Layout Composer, and 3D Tiles Tools for Q-Copilot MCP.
+Automated Print Layout Composer, and 3D Tiles Tools for the Q-Copilot plugins.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any
 from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize, Qt
 from qgis.PyQt.QtGui import QColor, QImage
 
+from ..core.brand import PRODUCT
 from ..core.compat import add_layer_cartographic, is_vector_layer, qgis_layout_mm_unit, qt_enum, render_unit, stop_and_wait_canvas_rendering
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.safe_export import export_tool, write_new_files
@@ -331,7 +332,7 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
     proj = QgsProject.instance()
     mgr = proj.layoutManager()
     iface = getattr(qgis.utils, "iface", None)
-    name = wanted = str(args.get("name") or "").strip() or "Q-Copilot MCP Map"
+    name = wanted = str(args.get("name") or "").strip() or f"{PRODUCT} Map"
     existing = mgr.layoutByName(name)
     replace = existing is not None and arg_flag(args, "replace")
     if replace:

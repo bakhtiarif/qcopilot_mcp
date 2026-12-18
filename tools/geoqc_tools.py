@@ -2,7 +2,7 @@
 """
 GeoQC Spatial Quality Control, Indonesian Domain Presets, Safe Non-Destructive
 Topology/Road Repair, Batch Folder CRS/Datum Scanner & HTML Audit Report Suite
-for Q-Copilot MCP (`tools/geoqc_tools.py`).
+for the Q-Copilot plugins (`tools/geoqc_tools.py`).
 
 Adapted from and compatible with `GeoQC` v0.2.0 (`https://github.com/nandaisnanda/GeoQC`,
 PyPI `geoqc`, Copyright (c) 2026 Ananda Gunawan, MIT License — see `NOTICE.md`).
@@ -31,6 +31,7 @@ from collections.abc import Iterable
 from contextlib import closing
 from typing import Any
 
+from ..core.brand import PRODUCT
 from ..core.compat import (
     add_layer_cartographic,
     close_connections,
@@ -1973,7 +1974,7 @@ def render_geoqc_html_report(title: str, audit_results: list[dict[str, Any]], cr
         ".partial ul{margin:4px 0;padding-left:18px;}"
         "</style></head><body>"
         f"<h1>{html.escape(title)}</h1>"
-        f"<div class='sub'>Q-Copilot MCP × {_REPORT_MARK} · Generated {html.escape(ts)}</div>"
+        f"<div class='sub'>{html.escape(PRODUCT)} × {_REPORT_MARK} · Generated {html.escape(ts)}</div>"
         f"{crs_block}{''.join(cards_html)}"
         "</body></html>"
     )
